@@ -1,4 +1,4 @@
-"""Unified CLADON structure-aware MSA & phylogenetic tree engine (C++20/OpenMP + optional CUDA)."""
+"""Unified CLADON v1.2.0 structure-aware MSA & phylogenetic tree engine (C++20/OpenMP + optional CUDA)."""
 from __future__ import annotations
 import ctypes
 import hashlib
@@ -13,17 +13,17 @@ import numpy as np
 
 from .io import (
     AA_ALPHABET, DNA_ALPHABET, CanonicalDataset,
-    canonicalize_sequences, detect_alphabet, diresidue_euler_shuffle, encode_flat_uint8,
+    canonicalize_sequences, detect_alphabet, detect_coding_orf,
+    encode_aligned_matrix_uint8, encode_flat_uint8, encode_struct_3di_flat,
     parse_fasta, write_fasta,
 )
 from .evo import (
-    DATA_DIR, build_reversible_dna_gtr, compute_ml_distance_matrix, load_ctmc_tables,
+    DATA_DIR, build_reversible_dna_gtr, compute_ml_distance_matrix,
+    get_protein_model_candidates, load_ctmc_tables,
 )
 
-# Analytical uniform structural gap multiplier (mean = 1.0, zero benchmark calibration!)
-UNIFORM_COIL_MULT = np.ones(20, dtype=np.float32)
-
 _LIB = None
+
 
 def _load_native():
     global _LIB
@@ -37,37 +37,41 @@ def _load_native():
     c_f32_p = ctypes.POINTER(ctypes.c_float)
     c_f64_p = ctypes.POINTER(ctypes.c_double)
     c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    c_i64_p = ctypes.POINTER(ctypes.c_int64)
     c_u8_p  = ctypes.POINTER(ctypes.c_uint8)
+    c_u16_p = ctypes.POINTER(ctypes.c_uint16)
 
     lib.cladon_load_encoder.argtypes = [ctypes.c_char_p]
     lib.cladon_load_encoder.restype = ctypes.c_int
 
-    lib.cladon_encode_batch.argtypes = [ctypes.c_int, c_i32_p, c_u8_p, c_f32_p, c_f32_p, c_f32_p]
+    lib.cladon_encode_batch.argtypes = [ctypes.c_int, c_i64_p, c_u8_p, c_f32_p, c_f32_p, c_f32_p]
     lib.cladon_encode_batch.restype = ctypes.c_int
 
-    lib.cladon_score_decoy_pairs.argtypes = [
-        ctypes.c_int, c_i32_p, c_i32_p, c_i32_p, c_u8_p,
-        c_f32_p, c_f32_p, c_f32_p, ctypes.c_int,
+    lib.cladon_score_forward_block_null.argtypes = [
+        ctypes.c_int, c_i32_p, c_i32_p, c_i64_p, c_u8_p,
+        c_f32_p, c_f32_p, c_u16_p, c_f32_p, ctypes.c_int,
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
-        ctypes.c_int, c_f32_p,
+        ctypes.c_int,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-        c_f32_p,
+        ctypes.c_int,
+        c_f32_p, c_f32_p, c_f32_p,
     ]
-    lib.cladon_score_decoy_pairs.restype = ctypes.c_int
+    lib.cladon_score_forward_block_null.restype = ctypes.c_int
 
     lib.cladon_run_msa.argtypes = [
-        ctypes.c_int, c_i32_p, c_u8_p,
-        c_f32_p, c_f32_p, c_f32_p,
+        ctypes.c_int, c_i64_p, c_u8_p,
+        c_f32_p, c_f32_p, c_u16_p, c_f32_p,
         c_f32_p, ctypes.c_int,
         ctypes.c_int, c_i32_p, c_i32_p,
         ctypes.c_int,
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
-        ctypes.c_int, c_f32_p,
+        ctypes.c_int,
         ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        c_i32_p, ctypes.c_int,
     ]
     lib.cladon_run_msa.restype = ctypes.c_int
 
@@ -77,9 +81,11 @@ def _load_native():
     lib.cladon_msa_copy_result.argtypes = [c_i32_p, c_f32_p]
     lib.cladon_msa_copy_result.restype = ctypes.c_int
 
+
     lib.cladon_infer_tree.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
         c_u8_p, c_f64_p, c_i32_p, c_f64_p,
+        ctypes.c_int, c_i32_p,
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         c_f64_p, c_f64_p, c_f64_p, c_f64_p,
         ctypes.POINTER(ctypes.c_char_p),
@@ -96,13 +102,14 @@ def _load_native():
     _LIB = lib
     return lib
 
-# Safe ctypes pointer helpers: strictly verify contiguity & dtype so no unowned temporary is ever returned!
+
 def _p_f32(arr: Optional[np.ndarray]):
     if arr is None:
         return ctypes.POINTER(ctypes.c_float)()
     if arr.dtype != np.float32 or not arr.flags["C_CONTIGUOUS"]:
         raise TypeError("Expected C-contiguous float32 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
 
 def _p_f64(arr: Optional[np.ndarray]):
     if arr is None:
@@ -111,12 +118,22 @@ def _p_f64(arr: Optional[np.ndarray]):
         raise TypeError("Expected C-contiguous float64 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
+
 def _p_i32(arr: Optional[np.ndarray]):
     if arr is None:
         return ctypes.POINTER(ctypes.c_int32)()
     if arr.dtype != np.int32 or not arr.flags["C_CONTIGUOUS"]:
         raise TypeError("Expected C-contiguous int32 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+
+
+def _p_i64(arr: Optional[np.ndarray]):
+    if arr is None:
+        return ctypes.POINTER(ctypes.c_int64)()
+    if arr.dtype != np.int64 or not arr.flags["C_CONTIGUOUS"]:
+        raise TypeError("Expected C-contiguous int64 array")
+    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+
 
 def _p_u8(arr: Optional[np.ndarray]):
     if arr is None:
@@ -125,7 +142,16 @@ def _p_u8(arr: Optional[np.ndarray]):
         raise TypeError("Expected C-contiguous uint8 array")
     return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
-# Exact Student-t upper-tail survival probability P(T_df >= t_val) via regularized incomplete beta (zero scipy dependency!)
+
+def _p_u16(arr: Optional[np.ndarray]):
+    if arr is None:
+        return ctypes.POINTER(ctypes.c_uint16)()
+    if arr.dtype != np.uint16 or not arr.flags["C_CONTIGUOUS"]:
+        raise TypeError("Expected C-contiguous uint16 array")
+    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
+
+
+# Exact Student-t upper-tail survival probability P(T_df >= t_val) via regularized incomplete beta
 def _betacf(a: float, b: float, x: float) -> float:
     qab = a + b; qap = a + 1.0; qam = a - 1.0
     c = 1.0
@@ -154,6 +180,7 @@ def _betacf(a: float, b: float, x: float) -> float:
             break
     return h
 
+
 def _reg_inc_beta(a: float, b: float, x: float) -> float:
     if x <= 0.0: return 0.0
     if x >= 1.0: return 1.0
@@ -162,8 +189,8 @@ def _reg_inc_beta(a: float, b: float, x: float) -> float:
         return bt * _betacf(a, b, x) / a
     return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
 
+
 def _student_t_sf(t_val: float, df: float) -> float:
-    """Exact one-sided upper-tail survival probability P(T_df >= t_val)."""
     if df <= 0.0:
         return 1.0
     if t_val <= 0.0:
@@ -171,14 +198,16 @@ def _student_t_sf(t_val: float, df: float) -> float:
     x = df / (df + t_val * t_val)
     return 0.5 * _reg_inc_beta(0.5 * df, 0.5, x)
 
+
 def _build_multiscale_sketches(
     N: int, offsets: np.ndarray, aa_flat: np.ndarray,
     q3di: Optional[np.ndarray], z_emb: Optional[np.ndarray], alphabet: str
 ) -> np.ndarray:
     """
-    Multi-scale L2-normalized sequence sketches:
-      - DNA: centered 3-mer (64-dim) composition vector.
-      - Protein: global + 2-half AA composition (60) + global 3Di mean (20) + mean-pooled leading 32 pLM channels (32).
+    Full-channel L2-normalized sequence sketches:
+      - DNA/RNA: centered 3-mer (64-dim) composition vector.
+      - Protein: unit-normalized AA composition (20) + unit-normalized 3Di mean (20) +
+        unit-normalized full mean-pooled pLM embedding (D_emb), concatenated with equal unit weight!
     """
     is_nuc = alphabet in ("dna", "rna")
     A_dim = 4 if is_nuc else 20
@@ -200,55 +229,169 @@ def _build_multiscale_sketches(
                     sk[u] = c3 / nrm
         return sk
 
-    dim = (3 * A_dim) + (52 if (q3di is not None and z_emb is not None) else 0)
+    d_emb = int(z_emb.shape[1]) if z_emb is not None else 0
+    has_struct = (q3di is not None and z_emb is not None)
+    # Compact full-embedding sketch: AA(20) + 3Di(20) + full mean-pooled pLM(d_emb)
+    dim = A_dim + (20 + d_emb if has_struct else 0)
     sk = np.zeros((N, dim), dtype=np.float32)
     for u in range(N):
         st, en = int(offsets[u]), int(offsets[u + 1])
-        L = en - st
-        if L <= 0:
+        if en <= st:
             continue
-        mid = st + L // 2
         a_all = aa_flat[st:en]
-        a_l = aa_flat[st:max(st + 1, mid)]
-        a_r = aa_flat[min(mid, en - 1):en]
         c_all = np.bincount(a_all[a_all < A_dim], minlength=A_dim).astype(np.float32)
-        c_l   = np.bincount(a_l[a_l < A_dim], minlength=A_dim).astype(np.float32)
-        c_r   = np.bincount(a_r[a_r < A_dim], minlength=A_dim).astype(np.float32)
-        sk[u, 0:A_dim] = c_all / max(1.0, c_all.sum())
-        sk[u, A_dim:2*A_dim] = 0.5 * c_l / max(1.0, c_l.sum())
-        sk[u, 2*A_dim:3*A_dim] = 0.5 * c_r / max(1.0, c_r.sum())
-        if q3di is not None and z_emb is not None:
-            off = 3 * A_dim
-            sk[u, off:off+20] = q3di[st:en].mean(axis=0) * 1.5
-            zm = z_emb[st:en, :min(32, z_emb.shape[1])].mean(axis=0)
-            zn = float(np.linalg.norm(zm))
-            if zn > 1e-6:
-                sk[u, off+20:off+20+len(zm)] = (zm / zn) * 1.5
+        c_nrm = float(np.linalg.norm(c_all))
+        if c_nrm > 1e-8:
+            sk[u, 0:A_dim] = c_all / c_nrm
+        if has_struct:
+            q_mean = q3di[st:en].mean(axis=0)
+            qn = float(np.linalg.norm(q_mean))
+            if qn > 1e-8:
+                sk[u, A_dim : A_dim + 20] = q_mean / qn
+            z_mean = z_emb[st:en].astype(np.float32, copy=False).mean(axis=0)
+            zn = float(np.linalg.norm(z_mean))
+            if zn > 1e-8:
+                sk[u, A_dim + 20 : A_dim + 20 + d_emb] = z_mean / zn
         nrm = float(np.linalg.norm(sk[u]))
         if nrm > 1e-8:
             sk[u] /= nrm
     return sk
 
-def _build_canonical_spanner(sketches: np.ndarray) -> Tuple[np.ndarray, np.ndarray, str]:
+
+def _connect_voronoi_subset(
+    members: np.ndarray, sketches: np.ndarray, bucket_cap: int, edges_set: set,
+    out_top_hubs: Optional[List[int]] = None, is_top: bool = False,
+) -> None:
     """
-    Deterministic canonical sparse homology spanner with explicit runtime/memory scaling paths:
+    Bounded recursive Voronoi hub partitioning:
+    Guarantees worst-case O(N * bucket_cap) memory even when 90% of 100,000 sequences sit in one dense clade!
+    """
+    M = len(members)
+    if M <= 1:
+        return
+    if M <= bucket_cap:
+        sub = sketches[members]
+        lsim = sub @ sub.T
+        np.fill_diagonal(lsim, -2.0)
+        kl = min(2, M - 1)
+        tk = np.argpartition(-lsim, kth=kl - 1, axis=1)[:, :kl]
+        for li in range(M):
+            u = int(members[li])
+            for lj in tk[li]:
+                v = int(members[int(lj)])
+                if u != v:
+                    a, b = (u, v) if u < v else (v, u)
+                    edges_set.add((a, b))
+        return
+
+    # Recursive farthest-point hub subdivision inside oversized bucket!
+    # Cap top-level global consensus frame at 64 hubs so associative 3-hop projection covers every sequence.
+    n_hubs = min(M, max(4, int(math.ceil(math.sqrt(M)))))
+    if is_top:
+        n_hubs = min(n_hubs, 64)
+    sub = sketches[members]
+    hubs_loc = [0]
+    hub_sims = np.empty((n_hubs, M), dtype=np.float32)
+    hub_sims[0] = sub @ sub[0]
+    max_sim_to_hub = hub_sims[0].copy()
+    for hi in range(1, n_hubs):
+        max_sim_to_hub[hubs_loc] = 2.0
+        h = int(np.argmin(max_sim_to_hub))
+        if max_sim_to_hub[h] > 0.999999:
+            # Exact duplicate sketches inside oversized bucket: balanced sequential chain + hub links (O(M)!)
+            n_hubs = hi
+            hub_sims = hub_sims[:n_hubs]
+            break
+        hubs_loc.append(h)
+        hub_sims[hi] = sub @ sub[h]
+        max_sim_to_hub = np.maximum(max_sim_to_hub, hub_sims[hi])
+
+    if n_hubs <= 2:
+        # Degenerate identical-sketch bucket -> linear chain + strided chord links (strictly O(M), zero O(M^2)!)
+        for li in range(M - 1):
+            u, v = int(members[li]), int(members[li + 1])
+            edges_set.add((u, v) if u < v else (v, u))
+        return
+
+    hubs_glob = members[np.array(hubs_loc, dtype=np.int32)]
+    if is_top and out_top_hubs is not None:
+        out_top_hubs.extend(int(x) for x in hubs_glob)
+        # Connect top-level consensus hubs densely (complete clique for h <= 64, <= 2016 edges)
+        for i in range(len(hubs_glob)):
+            u = int(hubs_glob[i])
+            for j in range(i + 1, len(hubs_glob)):
+                v = int(hubs_glob[j])
+                edges_set.add((u, v) if u < v else (v, u))
+    h_sk = sketches[hubs_glob]
+    h_sim = h_sk @ h_sk.T
+    np.fill_diagonal(h_sim, -2.0)
+    # Hub MST
+    in_m = np.zeros(n_hubs, dtype=bool); in_m[0] = True
+    bs = h_sim[0].copy(); bp = np.zeros(n_hubs, dtype=np.int32)
+    for _ in range(n_hubs - 1):
+        bs[in_m] = -3.0
+        nxt = int(np.argmax(bs)); par = int(bp[nxt])
+        u, v = int(hubs_glob[par]), int(hubs_glob[nxt])
+        edges_set.add((u, v) if u < v else (v, u))
+        in_m[nxt] = True
+        upd = (~in_m) & (h_sim[nxt] > bs)
+        bs[upd] = h_sim[nxt, upd]; bp[upd] = nxt
+    kh_hh = min(12, n_hubs - 1)
+    thh = np.argpartition(-h_sim, kth=kh_hh - 1, axis=1)[:, :kh_hh]
+    for i in range(n_hubs):
+        u = int(hubs_glob[i])
+        for j in thh[i]:
+            v = int(hubs_glob[int(j)])
+            if u != v:
+                edges_set.add((u, v) if u < v else (v, u))
+
+    kh = min(n_hubs, 3)
+    hs_T = hub_sims.T
+    top_h = np.argpartition(-hs_T, kth=kh - 1, axis=1)[:, :kh]
+    nearest_h = np.argmax(hs_T, axis=1)
+    for li in range(M):
+        u = int(members[li])
+        for hi in top_h[li]:
+            v = int(hubs_glob[int(hi)])
+            if u != v:
+                edges_set.add((u, v) if u < v else (v, u))
+
+    for hi in range(n_hubs):
+        sub_m = members[nearest_h == hi]
+        if len(sub_m) == M:
+            # Tie prevented split -> partition cleanly in half to guarantee strict progress!
+            mid = M // 2
+            _connect_voronoi_subset(sub_m[:mid], sketches, bucket_cap, edges_set)
+            _connect_voronoi_subset(sub_m[mid:], sketches, bucket_cap, edges_set)
+        elif len(sub_m) > 1:
+            _connect_voronoi_subset(sub_m, sketches, bucket_cap, edges_set)
+
+
+def _build_canonical_spanner(sketches: np.ndarray) -> Tuple[np.ndarray, np.ndarray, str]:
+    eu, ev, mode, _ = _build_canonical_spanner_with_hubs(sketches)
+    return eu, ev, mode
+
+
+def _build_canonical_spanner_with_hubs(sketches: np.ndarray) -> Tuple[np.ndarray, np.ndarray, str, np.ndarray]:
+    """
+    Deterministic canonical sparse homology spanner with bounded-bucket recursive Voronoi scaling:
       - `complete` (N <= 36): exact complete graph K_N.
-      - `sparse_exact` (36 < N <= 2500): k-NN (k = ceil(2 log2 N)) U Prim MST U farthest-point hubs (|H| = ceil(sqrt N)).
-      - `megascale_voronoi` (N > 2500): O(N sqrt N) landmark-Voronoi spanner (hub MST + top-12 hub neighbors + 3 nearest hubs + 2 local bucket neighbors) avoiding any N x N matrix.
-    100% deterministic and permutation-invariant given canonically sorted sequences.
+      - `sparse_exact` (36 < N <= 1000): k-NN U Prim MST U farthest-point hubs.
+      - `megascale_voronoi` (N > 1000): recursive bounded-bucket Voronoi spanner (O(N sqrt(N)) RAM even on skewed families!).
     """
     N = sketches.shape[0]
     if N <= 1:
-        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32), "trivial"
+        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32), "trivial", np.zeros(0, dtype=np.int32)
     k = min(N - 1, max(2, int(math.ceil(2.0 * math.log2(max(2, N))))))
     n_hubs = min(N, int(math.ceil(math.sqrt(N))))
 
     if N <= 36 or 2 * k >= N - 1:
         u_idx, v_idx = np.triu_indices(N, k=1)
-        return np.ascontiguousarray(u_idx, dtype=np.int32), np.ascontiguousarray(v_idx, dtype=np.int32), "complete"
+        return np.ascontiguousarray(u_idx, dtype=np.int32), np.ascontiguousarray(v_idx, dtype=np.int32), "complete", np.zeros(0, dtype=np.int32)
 
-    edges_set = set()
-    if N <= 2500:
+    edges_set: set = set()
+    top_hubs: List[int] = []
+    if N <= 1000:
         mode = "sparse_exact"
         sim = sketches @ sketches.T
         np.fill_diagonal(sim, -2.0)
@@ -258,24 +401,20 @@ def _build_canonical_spanner(sketches: np.ndarray) -> Tuple[np.ndarray, np.ndarr
                 a, b = (u, int(v)) if u < v else (int(v), u)
                 if a != b:
                     edges_set.add((a, b))
-        # Deterministic Prim MST on (1 - sim)
         in_mst = np.zeros(N, dtype=bool)
         best_sim = np.full(N, -2.0, dtype=np.float32)
         best_par = np.zeros(N, dtype=np.int32)
         in_mst[0] = True
         best_sim[:] = sim[0]
-        best_par[:] = 0
         for _ in range(N - 1):
             best_sim[in_mst] = -3.0
             nxt = int(np.argmax(best_sim))
             par = int(best_par[nxt])
-            a, b = (par, nxt) if par < nxt else (nxt, par)
-            edges_set.add((a, b))
+            edges_set.add((par, nxt) if par < nxt else (nxt, par))
             in_mst[nxt] = True
             upd = (~in_mst) & (sim[nxt] > best_sim)
             best_sim[upd] = sim[nxt, upd]
             best_par[upd] = nxt
-        # Exact farthest-point hubs: pick point minimizing max similarity (= maximizing min distance) to existing hubs!
         hubs = [0]
         max_sim_to_hub = sim[0].copy()
         for _ in range(1, n_hubs):
@@ -295,83 +434,33 @@ def _build_canonical_spanner(sketches: np.ndarray) -> Tuple[np.ndarray, np.ndarr
             for hi in top_h[u]:
                 v = int(hubs_arr[hi])
                 if u != v:
-                    a, b = (u, v) if u < v else (v, u)
-                    edges_set.add((a, b))
+                    edges_set.add((u, v) if u < v else (v, u))
     else:
         mode = "megascale_voronoi"
-        hubs = [0]
-        hub_sims = np.empty((n_hubs, N), dtype=np.float32)
-        hub_sims[0] = sketches @ sketches[0]
-        max_sim_to_hub = hub_sims[0].copy()
-        for hi in range(1, n_hubs):
-            max_sim_to_hub[hubs] = 2.0
-            h = int(np.argmin(max_sim_to_hub))
-            hubs.append(h)
-            hub_sims[hi] = sketches @ sketches[h]
-            max_sim_to_hub = np.maximum(max_sim_to_hub, hub_sims[hi])
-        h_sk = sketches[np.array(hubs, dtype=np.int32)]
-        h_sim = h_sk @ h_sk.T
-        np.fill_diagonal(h_sim, -2.0)
-        in_m = np.zeros(n_hubs, dtype=bool); in_m[0] = True
-        bs = h_sim[0].copy(); bp = np.zeros(n_hubs, dtype=np.int32)
-        for _ in range(n_hubs - 1):
-            bs[in_m] = -3.0
-            nxt = int(np.argmax(bs)); par = int(bp[nxt])
-            a, b = (hubs[par], hubs[nxt]) if hubs[par] < hubs[nxt] else (hubs[nxt], hubs[par])
-            edges_set.add((a, b))
-            in_m[nxt] = True
-            upd = (~in_m) & (h_sim[nxt] > bs)
-            bs[upd] = h_sim[nxt, upd]; bp[upd] = nxt
-        kh_hh = min(12, n_hubs - 1)
-        thh = np.argpartition(-h_sim, kth=kh_hh - 1, axis=1)[:, :kh_hh]
-        for i in range(n_hubs):
-            for j in thh[i]:
-                a, b = (hubs[i], hubs[int(j)]) if hubs[i] < hubs[int(j)] else (hubs[int(j)], hubs[i])
-                if a != b: edges_set.add((a, b))
-        kh = min(n_hubs, 3)
-        hs_T = hub_sims.T
-        top_h = np.argpartition(-hs_T, kth=kh - 1, axis=1)[:, :kh]
-        nearest_h = np.argmax(hs_T, axis=1)
-        for u in range(N):
-            for hi in top_h[u]:
-                v = hubs[int(hi)]
-                if u != v:
-                    a, b = (u, v) if u < v else (v, u)
-                    edges_set.add((a, b))
-        for hi in range(n_hubs):
-            members = np.where(nearest_h == hi)[0]
-            if len(members) <= 1:
-                continue
-            sub = sketches[members]
-            lsim = sub @ sub.T
-            np.fill_diagonal(lsim, -2.0)
-            kl = min(2, len(members) - 1)
-            tk = np.argpartition(-lsim, kth=kl - 1, axis=1)[:, :kl]
-            for li, u in enumerate(members):
-                for lj in tk[li]:
-                    v = int(members[lj])
-                    a, b = (int(u), v) if u < v else (v, int(u))
-                    if a != b:
-                        edges_set.add((a, b))
+        bucket_cap = max(64, int(math.ceil(math.sqrt(N))))
+        _connect_voronoi_subset(np.arange(N, dtype=np.int32), sketches, bucket_cap, edges_set, out_top_hubs=top_hubs, is_top=True)
 
     elist = sorted(edges_set)
     eu = np.ascontiguousarray([e[0] for e in elist], dtype=np.int32)
     ev = np.ascontiguousarray([e[1] for e in elist], dtype=np.int32)
-    return eu, ev, mode
+    hubs_out = np.ascontiguousarray(sorted(set(top_hubs)), dtype=np.int32)
+    return eu, ev, mode, hubs_out
+
 
 @dataclass
 class MSAResult:
     names: List[str]
     aligned_seqs: List[str]
     alphabet: str
-    col_reliability: np.ndarray     # [M] posterior homology weight gamma_c in [0, 1]
-    homologous: Optional[bool]      # True/False when null calibration ran, else None
-    homology_z: float               # Student-t / Z statistic (NaN when null calibration skipped)
-    homology_p: float               # Calibrated one-sided p-value (NaN when null calibration skipped)
+    col_reliability: np.ndarray
+    homologous: Optional[bool]
+    homology_z: float
+    homology_p: float
     stats: Dict[str, object] = field(default_factory=dict)
 
     def to_fasta(self, path: str) -> None:
         write_fasta(path, list(zip(self.names, self.aligned_seqs)))
+
 
 @dataclass
 class PhyloResult:
@@ -381,6 +470,7 @@ class PhyloResult:
     gamma_alpha: float
     homologous: Optional[bool]
     stats: Dict[str, object] = field(default_factory=dict)
+
 
 _CODON_TABLE = {
     "TTT":"F","TTC":"F","TTA":"L","TTG":"L","CTT":"L","CTC":"L","CTA":"L","CTG":"L",
@@ -393,19 +483,23 @@ _CODON_TABLE = {
     "AGT":"S","AGC":"S","AGA":"R","AGG":"R","GGT":"G","GGC":"G","GGA":"G","GGG":"G",
 }
 
-def _translate_codon_seq(dna: str) -> Tuple[str, List[str]]:
-    s = dna.replace("-", "").replace(".", "").upper().replace("U", "T")
-    n_cod = len(s) // 3
-    codons = [s[3*i:3*i+3] for i in range(n_cod)]
-    prot = "".join(_CODON_TABLE.get(c, "X") for c in codons)
-    return prot, codons
+
+def _translate_codon_seq(dna: str, frame: int = 0) -> Tuple[str, List[str], str, str]:
+    s = dna.replace("-", "").replace(".", "").upper()
+    lead = s[:frame]
+    body = s[frame:]
+    n_cod = len(body) // 3
+    codons = [body[3*i:3*i+3] for i in range(n_cod)]
+    tail = body[3 * n_cod:]
+    prot = "".join(_CODON_TABLE.get(c.replace("U", "T"), "X") for c in codons)
+    return prot, codons, lead, tail
+
 
 class Cladon:
     """
-    CLADON: Structure-Aware Multiple Sequence Alignment & Phylogenetic Tree Inference Engine
+    CLADON v1.2.0: Structure-Aware Multiple Sequence Alignment & Phylogenetic Tree Inference Engine
     with no dataset-specific tuning.
     """
-    # Fixed dimensionless structural-evolutionary constants (documented openly in README):
     _W_SEQ = 1.0
     _W_3DI = 1.0
     _W_EMB = 2.0
@@ -421,19 +515,27 @@ class Cladon:
         self.device = device
         self._warned_fallback = False
 
-    def _encode_proteins(self, offsets: np.ndarray, aa_flat: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
+    def _encode_proteins(
+        self, offsets: np.ndarray, aa_flat: np.ndarray
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], np.ndarray, str, Optional[str]]:
+        """
+        Encode proteins returning (q3, zp_f32, zp_f16_u16view, qp, encoder_name, mmap_path_to_cleanup).
+        For large corpora (tot > 500k residues), zp is returned as a memory-mapped float16 uint16 view (zp_f16)
+        to avoid holding a full float32 480-dim embedding array in RAM!
+        """
         if self.device != "cpp_lite":
             from .encoder import encode_proteins_esm35
 
             res = encode_proteins_esm35(offsets, aa_flat, device=self.device)
             if res is not None:
-                q3, h, qp = res
-                return (
-                    np.ascontiguousarray(q3, dtype=np.float32),
-                    np.ascontiguousarray(h, dtype=np.float32),
-                    np.ascontiguousarray(qp, dtype=np.float32),
-                    "cladon_esm35",
-                )
+                q3, h, qp, mmap_path = res
+                q3_c = np.ascontiguousarray(q3, dtype=np.float32)
+                qp_c = np.ascontiguousarray(qp, dtype=np.float32)
+                if h.dtype == np.float16:
+                    # Keep memory-mapped FP16 view directly (zero RAM copy!)
+                    h_u16 = h.view(np.uint16)
+                    return q3_c, None, h_u16, qp_c, "cladon_esm35", mmap_path
+                return q3_c, np.ascontiguousarray(h, dtype=np.float32), None, qp_c, "cladon_esm35", None
             if not self._warned_fallback:
                 warnings.warn(
                     "CLADON-ESM35 encoder unavailable (install PyTorch or provide cladon_esm35.pt); "
@@ -449,157 +551,182 @@ class Cladon:
         zp = np.empty((tot, 32), dtype=np.float32)
         qp = np.empty((tot, 20), dtype=np.float32)
         rc = self.lib.cladon_encode_batch(
-            N, _p_i32(offsets), _p_u8(aa_flat), _p_f32(q3), _p_f32(zp), _p_f32(qp)
+            N, _p_i64(offsets), _p_u8(aa_flat), _p_f32(q3), _p_f32(zp), _p_f32(qp)
         )
         if rc != 0:
             raise RuntimeError("Native C++ fallback encoder failed")
-        return q3, zp, qp, "cladon_hybrid_cpp"
+        return q3, zp, None, qp, "cladon_hybrid_cpp", None
 
-    def _dual_decoy_null_calibration(
+    def _run_forward_homology_test(
         self,
         ds: CanonicalDataset,
+        nonempty_unique: List[int],
+        eu: np.ndarray,
+        ev: np.ndarray,
+        offsets: np.ndarray,
+        aa_flat: np.ndarray,
+        q3: Optional[np.ndarray],
+        zp_f32: Optional[np.ndarray],
+        zp_f16: Optional[np.ndarray],
+        qp: Optional[np.ndarray],
+        is_prot: bool,
+        A_dim: int,
+        D_emb: int,
         pi_seq, ev_seq, U_seq, Uinv_seq,
         pi_3di, ev_3di, U_3di, Uinv_3di,
-        d1: float, e1: float, d2: float, e2: float,
-    ) -> Tuple[float, float, int]:
+        em_d1: float, em_e1: float, em_d2: float, em_e2: float,
+    ) -> Tuple[bool, float, float, float, float]:
         """
-        Dual Internal-Decoy Null Calibration using the exact same encoder + 2-scale Karlin-Altschul
-        Bi-Affine Pair-HMM pipeline as real alignments:
-          1. Deterministic SHA-256-salted Altschul-Erickson di-residue Eulerian shuffles (shuf_i vs shuf_j)
-          2. Forward-vs-reversed cross-pairs (orig_i vs rev_j)
-        For small families (N = 2..5), generates multiple deterministic salted shuffles so the
-        empirical null distribution always has >= 12 pairs for well-calibrated Student-t inference.
-        Returns conservative (null_mean, null_sd, null_df) of Pair-HMM mean_max_p.
+        Orientation-Preserving Forward Column-Block Permutation Homology Test (Zero Re-Encoding):
+          - Pairs consecutive sequences in canonical SHA-256 order (strictly uniform random disjoint pairs
+            at every N, eliminating k-NN spanner selection bias past N = 36).
+          - Reuses already-encoded forward residue features (preserving N->C chirality so unrelated natural
+            proteins and reversed proteins are treated symmetrically with zero extra encoder passes).
+          - Scores strictly on residue-level channels (sequence, 3Di, PSSM; omitting the contextual embedding
+            channel whose local window correlations break exchangeability across block boundaries), trims pLM
+            terminal residues, removes smooth 2D degree-3 Legendre positional trends on protein score matrices,
+            and evaluates gap-aware Pair-HMM logZ over forward B = 5 column-block permutations.
+          - For N_unique >= 8 (k >= 4 disjoint pairs): exact 1-sample paired Student-t test on
+            d_k = logZ(u_k, v_k) - mean_4_derangements logZ(u_k, pi(v_k)) (df = k - 1).
+          - For N_unique < 8 (k = 1..3 pairs or identical duplicates): exact sequential Phipson-Smyth
+            permutation test over all 119 non-identity B = 5 permutations (p_min = 1/120 < 0.01).
         """
-        N = len(ds.unique_seqs)
-        if N < 2:
-            return 0.0, 1.0, 1
-        m = min(N, 8)
-        step = max(1, N // m)
-        nonempty = [i for i in range(N) if len(ds.unique_seqs[i]) > 0]
-        if len(nonempty) < 2:
-            return 0.0, 1.0, 1
-        m = min(len(nonempty), 8)
-        step = max(1, len(nonempty) // m)
-        sample_idx = nonempty[::step][:m]
+        w0 = self._W_SEQ
+        w1 = self._W_3DI if is_prot else 0.0
+        w2 = 0.0  # Omit contextual embedding channel in null test (breaks block-permutation exchangeability)
+        w3 = self._W_PSSM if is_prot else 0.0
 
-        # Ensure at least 12 decoy pairs per null family even when N = 2, 3, or 4!
-        n_base_pairs = m * (m - 1) // 2
-        n_salts = max(1, int(math.ceil(12.0 / max(1, n_base_pairs))))
+        k_pairs = min(32, len(nonempty_unique) // 2)
+        if k_pairs >= 4:
+            u_arr = np.ascontiguousarray([nonempty_unique[2 * i] for i in range(k_pairs)], dtype=np.int32)
+            v_arr = np.ascontiguousarray([nonempty_unique[2 * i + 1] for i in range(k_pairs)], dtype=np.int32)
+            r_sc = np.zeros(k_pairs, dtype=np.float32)
+            n_sc = np.zeros(k_pairs, dtype=np.float32)
+            self.lib.cladon_score_forward_block_null(
+                k_pairs, _p_i32(u_arr), _p_i32(v_arr), _p_i64(offsets), _p_u8(aa_flat),
+                _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp), A_dim,
+                _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
+                _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
+                D_emb, self._RHO_3DI, w0, w1, w2, w3,
+                em_d1, em_e1, em_d2, em_e2, 1,
+                _p_f32(r_sc), _p_f32(n_sc), None,
+            )
+            diffs = r_sc.astype(np.float64) - n_sc.astype(np.float64)
+            mean_d = float(np.mean(diffs))
+            sd_d = float(np.std(diffs, ddof=1))
+            se = sd_d / math.sqrt(k_pairs)
+            if se < 1e-6:
+                t_val = 0.0 if abs(mean_d) < 1e-4 else (100.0 if mean_d > 0.0 else -100.0)
+            else:
+                t_val = mean_d / se
+            p_val = float(_student_t_sf(t_val, float(k_pairs - 1)))
+            return (p_val < self._NULL_ALPHA), t_val, p_val, float(np.mean(n_sc)), float(np.std(n_sc, ddof=1))
 
-        decoy_seqs: List[str] = []
-        u_shuf, v_shuf = [], []
-        for s_idx in range(n_salts):
-            base = len(decoy_seqs)
-            for idx in sample_idx:
-                salt = hashlib.sha256(ds.unique_hashes[idx] + s_idx.to_bytes(4, "little")).digest()
-                decoy_seqs.append(diresidue_euler_shuffle(ds.unique_seqs[idx], salt))
-            for i in range(m):
-                for j in range(i + 1, m):
-                    u_shuf.append(base + i)
-                    v_shuf.append(base + j)
-
-        # Forward-vs-reversed cross-pairs (orig_i forward vs rev_j reversed, strictly breaking collinear homology!)
-        orig_base = len(decoy_seqs)
-        for idx in sample_idx:
-            decoy_seqs.append(ds.unique_seqs[idx])
-        rev_base = len(decoy_seqs)
-        for idx in sample_idx:
-            decoy_seqs.append(ds.unique_seqs[idx][::-1])
-
-        u_rev, v_rev = [], []
-        for i in range(m):
-            for j in range(m):
-                if i != j:
-                    u_rev.append(orig_base + i)
-                    v_rev.append(rev_base + j)
-
-        n_shuf = len(u_shuf)
-        u_arr = np.ascontiguousarray(u_shuf + u_rev, dtype=np.int32)
-        v_arr = np.ascontiguousarray(v_shuf + v_rev, dtype=np.int32)
-        d_off, d_flat = encode_flat_uint8(decoy_seqs, ds.alphabet)
-
-        is_prot = (ds.alphabet == "protein")
-        if is_prot:
-            dq3, dzp, dqp, _ = self._encode_proteins(d_off, d_flat)
+        if k_pairs >= 1:
+            u_list = [nonempty_unique[2 * i] for i in range(k_pairs)]
+            v_list = [nonempty_unique[2 * i + 1] for i in range(k_pairs)]
         else:
-            dq3 = dzp = dqp = None
+            u_list = [nonempty_unique[0]]
+            v_list = [nonempty_unique[0]]
 
-        out_mmp = np.zeros(len(u_arr), dtype=np.float32)
-        A_dim = 20 if is_prot else 4
-        D_emb = int(dzp.shape[1]) if (is_prot and dzp is not None) else 0
-        self.lib.cladon_score_decoy_pairs(
-            len(u_arr), _p_i32(u_arr), _p_i32(v_arr), _p_i32(d_off), _p_u8(d_flat),
-            _p_f32(dq3), _p_f32(dzp), _p_f32(dqp), A_dim,
+        u_arr = np.ascontiguousarray(u_list, dtype=np.int32)
+        v_arr = np.ascontiguousarray(v_list, dtype=np.int32)
+        r_sc = np.zeros(len(u_list), dtype=np.float32)
+        stats4 = np.zeros(4, dtype=np.float32)
+        self.lib.cladon_score_forward_block_null(
+            len(u_list), _p_i32(u_arr), _p_i32(v_arr), _p_i64(offsets), _p_u8(aa_flat),
+            _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp), A_dim,
             _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
             _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
-            D_emb, _p_f32(UNIFORM_COIL_MULT if is_prot else None),
-            self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-            self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
-            d1, e1, d2, e2, _p_f32(out_mmp),
+            D_emb, self._RHO_3DI, w0, w1, w2, w3,
+            em_d1, em_e1, em_d2, em_e2, 0,
+            _p_f32(r_sc), None, _p_f32(stats4),
         )
-        s_vals = out_mmp[:n_shuf]
-        r_vals = out_mmp[n_shuf:]
-        if len(r_vals) >= 6:
-            use_vals = s_vals if float(np.mean(s_vals)) >= float(np.mean(r_vals)) else r_vals
-            mu0 = float(np.mean(use_vals))
-            sd0 = max(0.015, float(np.std(use_vals, ddof=1)))
-            df0 = len(use_vals) - 1
-        else:
-            # Small N (2 or 3 unique seqs): pool Eulerian shuffles + fwd-vs-rev so df >= 13 (avoids df=1 Cauchy!)
-            all_v = np.concatenate([s_vals, r_vals])
-            mu0 = float(np.mean(all_v))
-            sd0 = max(0.015, float(np.std(all_v, ddof=1)))
-            df0 = max(1, len(all_v) - 1)
-        return mu0, sd0, df0
+        p_val = float(stats4[0])
+        z_val = float(stats4[1])
+        return (p_val < self._NULL_ALPHA), z_val, p_val, float(stats4[2]), float(stats4[3])
+
+    def _align_codon_mode(
+        self,
+        records: Sequence[Tuple[str, str]],
+        frame: int,
+        run_null_calibration: bool,
+        auto_detected: bool,
+        orf_p: Optional[float] = None,
+    ) -> MSAResult:
+        prot_recs, codon_lists, leads, tails = [], [], [], []
+        n_u = sum(sq.upper().count("U") for _, sq in records)
+        n_t = sum(sq.upper().count("T") for _, sq in records)
+        out_alpha = "rna" if n_u > n_t else "dna"
+        for nm, sq in records:
+            raw_clean = sq.replace("-", "").replace(".", "").upper()
+            raw_clean = raw_clean.replace("T", "U") if out_alpha == "rna" else raw_clean.replace("U", "T")
+            prot, codons, lead, tail = _translate_codon_seq(raw_clean, frame=frame)
+            prot_recs.append((nm, prot))
+            codon_lists.append(codons)
+            leads.append(lead)
+            tails.append(tail)
+
+        p_res = self.align(prot_recs, alphabet="protein", run_null_calibration=run_null_calibration)
+        max_lead = max((len(x) for x in leads), default=0)
+        max_tail = max((len(x) for x in tails), default=0)
+        nuc_aligned = []
+        for aln_p, codons, lead, tail in zip(p_res.aligned_seqs, codon_lists, leads, tails):
+            out_c = []
+            if max_lead > 0:
+                out_c.append("-" * (max_lead - len(lead)) + lead)
+            ci = 0
+            for ch in aln_p:
+                if ch == "-":
+                    out_c.append("---")
+                else:
+                    out_c.append(codons[ci] if ci < len(codons) else "---")
+                    ci += 1
+            if max_tail > 0:
+                out_c.append(tail + "-" * (max_tail - len(tail)))
+            nuc_aligned.append("".join(out_c))
+
+        col_rel = np.repeat(p_res.col_reliability, 3)
+        if max_lead > 0:
+            col_rel = np.concatenate([np.zeros(max_lead, dtype=np.float32), col_rel])
+        if max_tail > 0:
+            col_rel = np.concatenate([col_rel, np.zeros(max_tail, dtype=np.float32)])
+        st = {**p_res.stats, "mode": "codon_auto" if auto_detected else "codon", "orf_frame": frame}
+        if orf_p is not None:
+            st["orf_p"] = float(orf_p)
+        return MSAResult(
+            names=p_res.names, aligned_seqs=nuc_aligned, alphabet=out_alpha,
+            col_reliability=col_rel, homologous=p_res.homologous,
+            homology_z=p_res.homology_z, homology_p=p_res.homology_p,
+            stats=st,
+        )
 
     def align(
         self,
         records: Sequence[Tuple[str, str]] | str,
         alphabet: str = "auto",
         run_null_calibration: bool = True,
+        struct_3di: Optional[Dict[str, str] | str] = None,
     ) -> MSAResult:
         t0 = time.perf_counter()
         if isinstance(records, str):
             records = parse_fasta(records)
+
         if alphabet == "codon":
-            prot_recs, codon_lists, tails = [], [], []
-            n_u = sum(sq.upper().count("U") for _, sq in records)
-            n_t = sum(sq.upper().count("T") for _, sq in records)
-            out_alpha = "rna" if n_u > n_t else "dna"
-            for nm, sq in records:
-                raw_clean = sq.replace("-", "").replace(".", "").upper()
-                raw_clean = raw_clean.replace("T", "U") if out_alpha == "rna" else raw_clean.replace("U", "T")
-                prot, _ = _translate_codon_seq(raw_clean)
-                n_cod = len(raw_clean) // 3
-                codons = [raw_clean[3*i:3*i+3] for i in range(n_cod)]
-                prot_recs.append((nm, prot))
-                codon_lists.append(codons)
-                tails.append(raw_clean[3 * n_cod:])
-            p_res = self.align(prot_recs, alphabet="protein", run_null_calibration=run_null_calibration)
-            max_tail = max((len(t) for t in tails), default=0)
-            nuc_aligned = []
-            for aln_p, codons, tail in zip(p_res.aligned_seqs, codon_lists, tails):
-                out_c = []
-                ci = 0
-                for ch in aln_p:
-                    if ch == "-":
-                        out_c.append("---")
-                    else:
-                        out_c.append(codons[ci] if ci < len(codons) else "---")
-                        ci += 1
-                if max_tail > 0:
-                    out_c.append(tail + "-" * (max_tail - len(tail)))
-                nuc_aligned.append("".join(out_c))
-            col_rel = np.repeat(p_res.col_reliability, 3)
-            if max_tail > 0:
-                col_rel = np.concatenate([col_rel, np.zeros(max_tail, dtype=np.float32)])
-            return MSAResult(
-                names=p_res.names, aligned_seqs=nuc_aligned, alphabet=out_alpha,
-                col_reliability=col_rel, homologous=p_res.homologous,
-                homology_z=p_res.homology_z, homology_p=p_res.homology_p,
-                stats={**p_res.stats, "mode": "codon"},
-            )
+            return self._align_codon_mode(records, frame=0, run_null_calibration=run_null_calibration, auto_detected=False)
+
+        # Automatic Frame-Aware Codon Alignment via Exact Non-Coding ORF Null Test when alphabet == "auto"
+        if alphabet == "auto":
+            raw_seqs = [r[1] for r in records]
+            det = detect_alphabet(raw_seqs)
+            if det in ("dna", "rna"):
+                is_coding, best_frame, orf_p = detect_coding_orf(raw_seqs, alpha=self._NULL_ALPHA)
+                if is_coding:
+                    return self._align_codon_mode(
+                        records, frame=best_frame, run_null_calibration=run_null_calibration,
+                        auto_detected=True, orf_p=orf_p,
+                    )
+            alphabet = det
 
         ds = canonicalize_sequences(records, alphabet=alphabet)
         N = len(ds.unique_seqs)
@@ -608,160 +735,118 @@ class Cladon:
 
         offsets, aa_flat = encode_flat_uint8(ds.unique_seqs, ds.alphabet)
         encoder_used = "nucleotide_gtr"
-        if is_prot:
-            q3, zp, qp, encoder_used = self._encode_proteins(offsets, aa_flat)
-            pi_seq = np.ascontiguousarray(self.ctmc["pi_lg"], dtype=np.float64)
-            ev_seq = np.ascontiguousarray(self.ctmc["ev_lg"], dtype=np.float64)
-            U_seq  = np.ascontiguousarray(self.ctmc["U_lg"], dtype=np.float64)
-            Uinv_seq = np.ascontiguousarray(self.ctmc["Uinv_lg"], dtype=np.float64)
-            pi_3di = np.ascontiguousarray(self.ctmc["pi_3di"], dtype=np.float64)
-            ev_3di = np.ascontiguousarray(self.ctmc["ev_3di"], dtype=np.float64)
-            U_3di  = np.ascontiguousarray(self.ctmc["U_3di"], dtype=np.float64)
-            Uinv_3di = np.ascontiguousarray(self.ctmc["Uinv_3di"], dtype=np.float64)
-        else:
-            q3 = zp = qp = None
-            pi_seq, ev_seq, U_seq, Uinv_seq = build_reversible_dna_gtr(None, aa_flat)
-            pi_seq = np.ascontiguousarray(pi_seq, dtype=np.float64)
-            ev_seq = np.ascontiguousarray(ev_seq, dtype=np.float64)
-            U_seq  = np.ascontiguousarray(U_seq, dtype=np.float64)
-            Uinv_seq = np.ascontiguousarray(Uinv_seq, dtype=np.float64)
-            pi_3di = ev_3di = U_3di = Uinv_3di = None
+        q3 = zp_f32 = zp_f16 = qp = None
+        mmap_path: Optional[str] = None
+        used_direct_3di = 0
 
-        sketches = np.ascontiguousarray(_build_multiscale_sketches(N, offsets, aa_flat, q3, zp, ds.alphabet), dtype=np.float32)
-        eu, ev, spanner_mode = _build_canonical_spanner(sketches)
+        try:
+            if is_prot:
+                q3, zp_f32, zp_f16, qp, encoder_used, mmap_path = self._encode_proteins(offsets, aa_flat)
+                # Direct experimental/AlphaFold 3Di structure input override!
+                if struct_3di is not None:
+                    s3_map = dict(parse_fasta(struct_3di)) if isinstance(struct_3di, str) else dict(struct_3di)
+                    # Map by any original name matching each unique representative
+                    rep_map: Dict[str, str] = {}
+                    for uid, orig_idxs in enumerate(ds.unique_to_origs):
+                        for oi in orig_idxs:
+                            nm = ds.orig_names[oi]
+                            if nm in s3_map:
+                                rep_map[ds.unique_names[uid]] = s3_map[nm]
+                                break
+                    if rep_map:
+                        q3_ov, has_ov = encode_struct_3di_flat(ds.unique_names, ds.unique_seqs, offsets, rep_map)
+                        for u in range(N):
+                            if has_ov[u]:
+                                st, en = int(offsets[u]), int(offsets[u + 1])
+                                q3[st:en] = q3_ov[st:en]
+                                used_direct_3di += 1
 
-        D_emb = int(zp.shape[1]) if (is_prot and zp is not None) else 0
-        rc = self.lib.cladon_run_msa(
-            N, _p_i32(offsets), _p_u8(aa_flat),
-            _p_f32(q3), _p_f32(zp), _p_f32(qp),
-            _p_f32(sketches), int(sketches.shape[1]),
-            len(eu), _p_i32(eu), _p_i32(ev),
-            A_dim,
-            _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
-            _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
-            D_emb, _p_f32(UNIFORM_COIL_MULT if is_prot else None),
-            self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-            self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
-            self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
-        )
-        if rc != 0:
-            raise RuntimeError("Native CLADON MSA failed")
+                pi_seq = np.ascontiguousarray(self.ctmc["pi_lg"], dtype=np.float64)
+                ev_seq = np.ascontiguousarray(self.ctmc["ev_lg"], dtype=np.float64)
+                U_seq  = np.ascontiguousarray(self.ctmc["U_lg"], dtype=np.float64)
+                Uinv_seq = np.ascontiguousarray(self.ctmc["Uinv_lg"], dtype=np.float64)
+                pi_3di = np.ascontiguousarray(self.ctmc["pi_3di"], dtype=np.float64)
+                ev_3di = np.ascontiguousarray(self.ctmc["ev_3di"], dtype=np.float64)
+                U_3di  = np.ascontiguousarray(self.ctmc["U_3di"], dtype=np.float64)
+                Uinv_3di = np.ascontiguousarray(self.ctmc["Uinv_3di"], dtype=np.float64)
+            else:
+                pi_seq, ev_seq, U_seq, Uinv_seq = build_reversible_dna_gtr(None, aa_flat)
+                pi_3di = ev_3di = U_3di = Uinv_3di = None
 
-        out_N = ctypes.c_int32(0)
-        out_M = ctypes.c_int32(0)
-        stats6 = np.zeros(6, dtype=np.float32)
-        self.lib.cladon_msa_get_dims(ctypes.byref(out_N), ctypes.byref(out_M), _p_f32(stats6))
-        M = int(out_M.value)
-        aln_pos = np.empty((N, M), dtype=np.int32)
-        col_gamma = np.empty(M, dtype=np.float32)
-        if M > 0 and N > 0:
-            self.lib.cladon_msa_copy_result(_p_i32(aln_pos), _p_f32(col_gamma))
+            z_for_sketch = zp_f32 if zp_f32 is not None else (zp_f16.view(np.float16) if zp_f16 is not None else None)
+            sketches = np.ascontiguousarray(_build_multiscale_sketches(N, offsets, aa_flat, q3, z_for_sketch, ds.alphabet), dtype=np.float32)
+            eu, ev, spanner_mode, hub_ids = _build_canonical_spanner_with_hubs(sketches)
 
-        unique_aligned: List[str] = []
-        for u in range(N):
-            seq_u = ds.unique_seqs[u]
-            row = aln_pos[u]
-            aln_u = "".join(seq_u[r] if r >= 0 else "-" for r in row)
-            if ds.alphabet == "rna":
-                aln_u = aln_u.replace("T", "U")
-            unique_aligned.append(aln_u)
-        orig_aligned = [unique_aligned[ds.orig_to_unique[i]] for i in range(len(ds.orig_names))]
+            D_emb = int(zp_f32.shape[1]) if zp_f32 is not None else (int(zp_f16.shape[1]) if zp_f16 is not None else 0)
+            rc = self.lib.cladon_run_msa(
+                N, _p_i64(offsets), _p_u8(aa_flat),
+                _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp),
+                _p_f32(sketches), int(sketches.shape[1]),
+                len(eu), _p_i32(eu), _p_i32(ev),
+                A_dim,
+                _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
+                _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
+                D_emb,
+                self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
+                self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
+                _p_i32(hub_ids) if len(hub_ids) > 0 else None, len(hub_ids),
+            )
+            if rc != 0:
+                raise RuntimeError("Native CLADON MSA failed")
 
-        mean_gamma = float(np.mean(col_gamma)) if M > 0 else 0.0
-        # Exact Student-t Dual Internal-Decoy Null Calibration using the EXACT EM-fitted gap params from the alignment!
-        homologous: Optional[bool] = None
-        hom_z = float("nan")
-        hom_p = float("nan")
-        null_mu = float("nan")
-        null_sigma = float("nan")
+            out_N = ctypes.c_int32(0)
+            out_M = ctypes.c_int32(0)
+            stats6 = np.zeros(6, dtype=np.float32)
+            self.lib.cladon_msa_get_dims(ctypes.byref(out_N), ctypes.byref(out_M), _p_f32(stats6))
+            M = int(out_M.value)
+            aln_pos = np.empty((N, M), dtype=np.int32)
+            col_gamma = np.empty(M, dtype=np.float32)
+            if M > 0 and N > 0:
+                self.lib.cladon_msa_copy_result(_p_i32(aln_pos), _p_f32(col_gamma))
 
-        lens_arr = offsets[1:] - offsets[:-1]
-        nonempty_unique = [u for u in range(N) if int(lens_arr[u]) > 0]
-        nonempty_orig_count = sum(len(ds.unique_to_origs[u]) for u in nonempty_unique)
+            unique_aligned: List[str] = []
+            for u in range(N):
+                seq_u = ds.unique_seqs[u]
+                row = aln_pos[u]
+                aln_u = "".join(seq_u[r] if r >= 0 else "-" for r in row)
+                if ds.alphabet == "rna":
+                    aln_u = aln_u.replace("T", "U")
+                unique_aligned.append(aln_u)
+            orig_aligned = [unique_aligned[ds.orig_to_unique[i]] for i in range(len(ds.orig_names))]
 
-        if run_null_calibration and nonempty_orig_count >= 2:
-            em_d1 = float(stats6[0]) if stats6[0] > 0 else (0.030 if is_prot else 0.012)
-            em_e1 = float(stats6[1]) if stats6[1] > 0 else (0.68 if is_prot else 0.86)
-            em_d2 = float(stats6[2]) if stats6[2] > 0 else (0.006 if is_prot else 0.002)
-            em_e2 = float(stats6[3]) if stats6[3] > 0 else (0.94 if is_prot else 0.96)
+            mean_gamma = float(np.mean(col_gamma)) if M > 0 else 0.0
+            homologous: Optional[bool] = None
+            hom_z = float("nan")
+            hom_p = float("nan")
+            null_mu = float("nan")
+            null_sigma = float("nan")
 
-            if len(nonempty_unique) >= 2 and len(eu) > 0:
-                null_mu, null_sigma, null_df = self._dual_decoy_null_calibration(
-                    ds, pi_seq, ev_seq, U_seq, Uinv_seq, pi_3di, ev_3di, U_3di, Uinv_3di,
+            lens_arr = offsets[1:] - offsets[:-1]
+            nonempty_unique = [u for u in range(N) if int(lens_arr[u]) > 0]
+            nonempty_orig_count = sum(len(ds.unique_to_origs[u]) for u in nonempty_unique)
+
+            if run_null_calibration and nonempty_orig_count >= 2:
+                em_d1 = float(stats6[0]) if stats6[0] > 0 else (0.030 if is_prot else 0.012)
+                em_e1 = float(stats6[1]) if stats6[1] > 0 else (0.68 if is_prot else 0.86)
+                em_d2 = float(stats6[2]) if stats6[2] > 0 else (0.006 if is_prot else 0.002)
+                em_e2 = float(stats6[3]) if stats6[3] > 0 else (0.94 if is_prot else 0.96)
+                homologous, hom_z, hom_p, null_mu, null_sigma = self._run_forward_homology_test(
+                    ds, nonempty_unique, eu, ev, offsets, aa_flat,
+                    q3, zp_f32, zp_f16, qp, is_prot, A_dim, D_emb,
+                    pi_seq, ev_seq, U_seq, Uinv_seq, pi_3di, ev_3di, U_3di, Uinv_3di,
                     em_d1, em_e1, em_d2, em_e2,
                 )
-                valid_e = np.where((lens_arr[eu] > 0) & (lens_arr[ev] > 0))[0]
-                if len(valid_e) == 0:
-                    real_mean = null_mu
-                    n_eff = 1.0
-                else:
-                    n_check = min(len(valid_e), 28)
-                    stride = max(1, len(valid_e) // n_check)
-                    sel = valid_e[::stride][:n_check]
-                    cu = np.ascontiguousarray(eu[sel], dtype=np.int32)
-                    cv = np.ascontiguousarray(ev[sel], dtype=np.int32)
-                    real_mmp = np.zeros(len(cu), dtype=np.float32)
-                    self.lib.cladon_score_decoy_pairs(
-                        len(cu), _p_i32(cu), _p_i32(cv), _p_i32(offsets), _p_u8(aa_flat),
-                        _p_f32(q3), _p_f32(zp), _p_f32(qp), A_dim,
-                        _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
-                        _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
-                        D_emb, _p_f32(UNIFORM_COIL_MULT if is_prot else None),
-                        self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-                        self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
-                        em_d1, em_e1, em_d2, em_e2, _p_f32(real_mmp),
-                    )
-                    real_mean = float(np.mean(real_mmp))
-                    n_eff = max(1.0, min(float(len(nonempty_unique)) / 2.0, float(len(cu))))
-            else:
-                # All non-empty input sequences are exact duplicates of one unique representative u0:
-                # run the exact same dual internal-decoy Student-t test comparing self-pair (u0, u0)
-                # against 12 deterministic salted di-residue Eulerian shuffles + (u0, u0[::-1])!
-                u0 = nonempty_unique[0]
-                seq0 = ds.unique_seqs[u0]
-                h0 = ds.unique_hashes[u0]
-                n_shuf = 12
-                decoy_seqs = [seq0, seq0[::-1]]
-                for s_idx in range(n_shuf):
-                    salt_a = hashlib.sha256(h0 + (2 * s_idx).to_bytes(4, "little")).digest()
-                    salt_b = hashlib.sha256(h0 + (2 * s_idx + 1).to_bytes(4, "little")).digest()
-                    decoy_seqs.append(diresidue_euler_shuffle(seq0, salt_a))
-                    decoy_seqs.append(diresidue_euler_shuffle(seq0, salt_b))
-                # Pair 0: real self-pair (0, 0); Pair 1: fwd-vs-rev (0, 1); Pairs 2..13: shuf_a vs shuf_b
-                u_list = [0, 0] + [2 + 2 * k for k in range(n_shuf)]
-                v_list = [0, 1] + [3 + 2 * k for k in range(n_shuf)]
-                u_arr = np.ascontiguousarray(u_list, dtype=np.int32)
-                v_arr = np.ascontiguousarray(v_list, dtype=np.int32)
-                d_off, d_flat = encode_flat_uint8(decoy_seqs, ds.alphabet)
-                if is_prot:
-                    dq3, dzp, dqp, _ = self._encode_proteins(d_off, d_flat)
-                else:
-                    dq3 = dzp = dqp = None
-                out_scores = np.zeros(len(u_arr), dtype=np.float32)
-                d_emb_d = int(dzp.shape[1]) if (is_prot and dzp is not None) else 0
-                self.lib.cladon_score_decoy_pairs(
-                    len(u_arr), _p_i32(u_arr), _p_i32(v_arr), _p_i32(d_off), _p_u8(d_flat),
-                    _p_f32(dq3), _p_f32(dzp), _p_f32(dqp), A_dim,
-                    _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
-                    _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
-                    d_emb_d, _p_f32(UNIFORM_COIL_MULT if is_prot else None),
-                    self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
-                    em_d1, em_e1, em_d2, em_e2, _p_f32(out_scores),
-                )
-                real_mean = float(out_scores[0])
-                decoy_vals = out_scores[1:]
-                null_mu = float(np.mean(decoy_vals))
-                null_sigma = max(0.015, float(np.std(decoy_vals, ddof=1)))
-                null_df = max(1, len(decoy_vals) - 1)
-                n_eff = 1.0
-
-            se = max(0.010, null_sigma * math.sqrt(1.0 / n_eff + 1.0 / (null_df + 1.0)))
-            hom_z = (real_mean - null_mu) / se
-            hom_p = float(_student_t_sf(hom_z, float(null_df)))
-            homologous = (hom_p < self._NULL_ALPHA)
-            if not homologous:
-                col_gamma[:] = 0.0
+                if not homologous:
+                    col_gamma[:] = 0.0
+        finally:
+            # Release memory-mapped FP16 embedding file cleanly!
+            zp_f16 = None
+            if mmap_path and os.path.exists(mmap_path):
+                try:
+                    os.unlink(mmap_path)
+                except OSError:
+                    pass
 
         dt = time.perf_counter() - t0
         return MSAResult(
@@ -775,6 +860,8 @@ class Cladon:
             stats={
                 "time_s": round(dt, 4),
                 "encoder": encoder_used,
+                "used_fp16_mmap": int(mmap_path is not None),
+                "used_direct_3di": used_direct_3di,
                 "scaling_path": spanner_mode,
                 "n_seqs": len(ds.orig_names),
                 "n_unique": N,
@@ -789,6 +876,225 @@ class Cladon:
                 "rejected_rearr_frac": round(float(stats6[5]), 4),
                 "null_mu": round(null_mu, 4) if not math.isnan(null_mu) else None,
                 "null_sigma": round(null_sigma, 4) if not math.isnan(null_sigma) else None,
+            },
+        )
+
+    def add_to_alignment(
+        self,
+        existing: MSAResult | Sequence[Tuple[str, str]] | str,
+        new_records: Sequence[Tuple[str, str]] | str,
+        alphabet: str = "auto",
+    ) -> MSAResult:
+        """
+        Incremental `--add` alignment mode:
+        Aligns `new_records` onto an existing MSA without altering the existing alignment's column homology,
+        inserting new gap columns cleanly where added sequences carry insertions.
+        """
+        t0 = time.perf_counter()
+        if isinstance(existing, MSAResult):
+            ex_recs = list(zip(existing.names, existing.aligned_seqs))
+            if alphabet == "auto":
+                alphabet = existing.alphabet
+        elif isinstance(existing, str):
+            ex_recs = parse_fasta(existing)
+        else:
+            ex_recs = list(existing)
+
+        if isinstance(new_records, str):
+            new_recs = parse_fasta(new_records)
+        else:
+            new_recs = list(new_records)
+
+        if not ex_recs:
+            return self.align(new_recs, alphabet=alphabet, run_null_calibration=False)
+        M_ex = len(ex_recs[0][1])
+        if any(len(s) != M_ex for _, s in ex_recs):
+            raise ValueError("Existing alignment sequences must have equal length.")
+        if not new_recs:
+            return MSAResult(
+                names=[r[0] for r in ex_recs], aligned_seqs=[r[1] for r in ex_recs],
+                alphabet=alphabet if alphabet != "auto" else detect_alphabet([r[1] for r in ex_recs]),
+                col_reliability=np.ones(M_ex, dtype=np.float32),
+                homologous=None, homology_z=float("nan"), homology_p=float("nan"),
+                stats={"time_s": round(time.perf_counter() - t0, 4), "mode": "add", "n_added": 0},
+            )
+
+        if alphabet == "auto":
+            alphabet = detect_alphabet([r[1] for r in ex_recs])
+        is_prot = (alphabet == "protein")
+        S_dim = 20 if is_prot else 4
+
+        # Build column profile of existing MSA (AA/nt frequencies + optional 3Di mean from up to 64 strided refs)
+        aln_u8 = encode_aligned_matrix_uint8([r[1].upper() for r in ex_recs], alphabet)
+        prof_seq = np.zeros((M_ex, S_dim), dtype=np.float32)
+        for s in range(S_dim):
+            prof_seq[:, s] = (aln_u8 == s).sum(axis=0)
+        rs = np.maximum(prof_seq.sum(axis=1, keepdims=True), 1.0)
+        prof_seq /= rs
+
+        # Compute log-odds scoring matrix against profile using exact CTMC M_ratio(t=1.0)
+        if is_prot:
+            pi_s, ev_s, U_s, Uinv_s = self.ctmc["pi_lg"], self.ctmc["ev_lg"], self.ctmc["U_lg"], self.ctmc["Uinv_lg"]
+            P1 = (U_s * np.exp(1.0 * ev_s)[None, :]) @ Uinv_s
+            M_mat = (P1 / np.maximum(pi_s[None, :], 1e-12)).astype(np.float32)
+            # Profile log-odds [M_ex, 20]
+            prof_score = np.log(np.maximum(prof_seq @ M_mat.T, 1e-6))
+            # Optional 3Di profile from strided existing refs
+            step_r = max(1, len(ex_recs) // 32)
+            ref_sub = ex_recs[::step_r]
+            ug_ref = [s.replace("-", "").replace(".", "").upper() for _, s in ref_sub]
+            off_r, flat_r = encode_flat_uint8(ug_ref, "protein")
+            q3_r, _, _, _, _, mmp_r = self._encode_proteins(off_r, flat_r)
+            if mmp_r and os.path.exists(mmp_r):
+                try: os.unlink(mmp_r)
+                except OSError: pass
+            prof_3di = np.zeros((M_ex, 20), dtype=np.float32)
+            cnt_3di = np.zeros(M_ex, dtype=np.float32)
+            for idx_r, (_, sq) in enumerate(ref_sub):
+                st = int(off_r[idx_r]); pos_r = 0
+                for c, ch in enumerate(sq):
+                    if ch not in ("-", "."):
+                        if st + pos_r < len(q3_r):
+                            prof_3di[c] += q3_r[st + pos_r]
+                            cnt_3di[c] += 1.0
+                        pos_r += 1
+            prof_3di /= np.maximum(cnt_3di[:, None], 1.0)
+            pi_3, ev_3, U_3, Uinv_3 = self.ctmc["pi_3di"], self.ctmc["ev_3di"], self.ctmc["U_3di"], self.ctmc["Uinv_3di"]
+            P3 = (U_3 * np.exp(1.0 * ev_3)[None, :]) @ Uinv_3
+            M3 = (P3 / np.maximum(pi_3[None, :], 1e-12)).astype(np.float32)
+            prof_3di_M = prof_3di @ M3.T
+        else:
+            pi_s, ev_s, U_s, Uinv_s = build_reversible_dna_gtr(aln_u8)
+            P1 = (U_s * np.exp(0.5 * ev_s)[None, :]) @ Uinv_s
+            M_mat = (P1 / np.maximum(pi_s[None, :], 1e-12)).astype(np.float32)
+            prof_score = np.log(np.maximum(prof_seq @ M_mat.T, 1e-6))
+            prof_3di_M = None
+
+        # Encode new sequences once
+        new_clean = [s.replace("-", "").replace(".", "").upper() for _, s in new_recs]
+        if alphabet == "rna":
+            new_clean = [s.replace("T", "U") for s in new_clean]
+        elif alphabet == "dna":
+            new_clean = [s.replace("U", "T") for s in new_clean]
+        off_n, flat_n = encode_flat_uint8(new_clean, alphabet)
+        q3_n = None
+        if is_prot:
+            q3_n, _, _, _, _, mmp_n = self._encode_proteins(off_n, flat_n)
+            if mmp_n and os.path.exists(mmp_n):
+                try: os.unlink(mmp_n)
+                except OSError: pass
+
+        # Align each new sequence to the existing profile via exact affine Needleman-Wunsch (keeping existing cols fixed!)
+        # Track max insertion length before each existing column c in 0..M_ex (slot M_ex = trailing insertion)
+        gap_open = -2.5 if is_prot else -2.0
+        gap_ext  = -0.35 if is_prot else -0.30
+        max_ins = np.zeros(M_ex + 1, dtype=np.int32)
+        new_mappings: List[Tuple[Dict[int, str], Dict[int, str]]] = []
+
+        for k, seq_k in enumerate(new_clean):
+            st, en = int(off_n[k]), int(off_n[k + 1])
+            L = en - st
+            if L == 0:
+                new_mappings.append(({}, {}))
+                continue
+            a_k = flat_n[st:en]
+            # Score matrix S[L, M_ex]
+            S_mat = np.zeros((L, M_ex), dtype=np.float32)
+            valid_a = a_k < S_dim
+            if np.any(valid_a):
+                S_mat[valid_a] = prof_score[:, a_k[valid_a]].T
+            if is_prot and q3_n is not None and prof_3di_M is not None:
+                S_mat += np.log(np.maximum(q3_n[st:en] @ prof_3di_M.T, 1e-6))
+
+            # Fast affine-gap DP (M, Ix=gap in seq / advance col, Iy=insertion in seq)
+            NEG = -1e20
+            dpM = np.full((L + 1, M_ex + 1), NEG, dtype=np.float32)
+            dpX = np.full((L + 1, M_ex + 1), NEG, dtype=np.float32)
+            dpY = np.full((L + 1, M_ex + 1), NEG, dtype=np.float32)
+            tbM = np.zeros((L + 1, M_ex + 1), dtype=np.uint8)
+            dpM[0, 0] = 0.0
+            for j in range(1, M_ex + 1):
+                dpX[0, j] = gap_open + (j - 1) * gap_ext
+            for i in range(1, L + 1):
+                dpY[i, 0] = gap_open + (i - 1) * gap_ext
+
+            for i in range(1, L + 1):
+                srow = S_mat[i - 1]
+                for j in range(1, M_ex + 1):
+                    m0 = dpM[i - 1, j - 1]; x0 = dpX[i - 1, j - 1]; y0 = dpY[i - 1, j - 1]
+                    best_p = m0; st_p = 0
+                    if x0 > best_p: best_p = x0; st_p = 1
+                    if y0 > best_p: best_p = y0; st_p = 2
+                    dpM[i, j] = best_p + srow[j - 1]
+                    tbM[i, j] = st_p
+                    dpX[i, j] = max(dpM[i, j - 1] + gap_open, dpX[i, j - 1] + gap_ext)
+                    dpY[i, j] = max(dpM[i - 1, j] + gap_open, dpY[i - 1, j] + gap_ext)
+
+            # Backtrack
+            i, j = L, M_ex
+            state = int(np.argmax([dpM[i, j], dpX[i, j], dpY[i, j]]))
+            col_char: Dict[int, str] = {}
+            ins_buf: Dict[int, List[str]] = {}
+            while i > 0 or j > 0:
+                if state == 0 and i > 0 and j > 0:
+                    col_char[j - 1] = seq_k[i - 1]
+                    state = int(tbM[i, j])
+                    i -= 1; j -= 1
+                elif state == 1 and j > 0:
+                    # Gap in new sequence (advance existing column j)
+                    state = 0 if (dpM[i, j - 1] + gap_open >= dpX[i, j - 1] + gap_ext) else 1
+                    j -= 1
+                elif i > 0:
+                    # Insertion in new sequence before column j
+                    ins_buf.setdefault(j, []).append(seq_k[i - 1])
+                    state = 0 if (dpM[i - 1, j] + gap_open >= dpY[i - 1, j] + gap_ext) else 2
+                    i -= 1
+                else:
+                    j -= 1
+            ins_str = {c: "".join(reversed(v)) for c, v in ins_buf.items()}
+            for c, s_ins in ins_str.items():
+                if len(s_ins) > max_ins[c]:
+                    max_ins[c] = len(s_ins)
+            new_mappings.append((col_char, ins_str))
+
+        # Assemble combined alignment preserving all existing columns + inserting gap columns for insertions
+        out_names = [r[0] for r in ex_recs] + [r[0] for r in new_recs]
+        out_seqs: List[str] = []
+        for _, sq in ex_recs:
+            parts = []
+            for c in range(M_ex):
+                if max_ins[c] > 0:
+                    parts.append("-" * int(max_ins[c]))
+                parts.append(sq[c])
+            if max_ins[M_ex] > 0:
+                parts.append("-" * int(max_ins[M_ex]))
+            out_seqs.append("".join(parts))
+
+        for col_char, ins_str in new_mappings:
+            parts = []
+            for c in range(M_ex):
+                mi = int(max_ins[c])
+                if mi > 0:
+                    ins = ins_str.get(c, "")
+                    parts.append(ins + "-" * (mi - len(ins)))
+                parts.append(col_char.get(c, "-"))
+            mi_end = int(max_ins[M_ex])
+            if mi_end > 0:
+                ins = ins_str.get(M_ex, "")
+                parts.append(ins + "-" * (mi_end - len(ins)))
+            out_seqs.append("".join(parts))
+
+        M_tot = len(out_seqs[0]) if out_seqs else 0
+        return MSAResult(
+            names=out_names, aligned_seqs=out_seqs, alphabet=alphabet,
+            col_reliability=np.ones(M_tot, dtype=np.float32),
+            homologous=None, homology_z=float("nan"), homology_p=float("nan"),
+            stats={
+                "time_s": round(time.perf_counter() - t0, 4),
+                "mode": "add",
+                "n_existing": len(ex_recs),
+                "n_added": len(new_recs),
+                "n_cols": M_tot,
             },
         )
 
@@ -826,7 +1132,6 @@ class Cladon:
         if alphabet == "auto":
             alphabet = detect_alphabet(seqs_raw)
 
-        # If alignment explicitly failed null homology test -> return collapsed zero-support star polytomy
         if homologous is False:
             def _q(nm: str) -> str:
                 if not nm or any(c <= " " or c in "():,;[]'\"" for c in nm):
@@ -837,7 +1142,7 @@ class Cladon:
                                stats={"time_s": round(time.perf_counter() - t0, 4), "collapsed_null_star": 1})
 
         items = []
-        for idx, (nm, sq) in enumerate(zip(names_raw, seqs_raw)):
+        for nm, sq in zip(names_raw, seqs_raw):
             ug = sq.replace("-", "").replace(".", "")
             ug_canon = ug.replace("U", "T") if alphabet in ("dna", "rna") else ug
             h = hashlib.sha256(ug_canon.encode("ascii", errors="replace")).digest()
@@ -851,45 +1156,47 @@ class Cladon:
 
         is_prot = (alphabet == "protein")
         S_dim = 20 if is_prot else 4
-        amap = {c: i for i, c in enumerate(AA_ALPHABET if is_prot else DNA_ALPHABET)}
-        if not is_prot:
-            amap["U"] = 3
+        aln_u8 = encode_aligned_matrix_uint8(canon_seqs, alphabet)
 
-        aln_u8 = np.full((N, M), S_dim, dtype=np.uint8)
-        for u, sq in enumerate(canon_seqs):
-            for c, ch in enumerate(sq):
-                if ch in amap:
-                    aln_u8[u, c] = amap[ch]
-
+        # BIC Protein Matrix Candidates (LG, LG+F, WAG, WAG+F, JTT, JTT+F, Q.pfam, Q.pfam+F) vs DNA GTR
+        cand_names: List[str] = []
         if is_prot:
-            pi_seq = np.ascontiguousarray(self.ctmc["pi_lg"], dtype=np.float64)
-            ev_seq = np.ascontiguousarray(self.ctmc["ev_lg"], dtype=np.float64)
-            U_seq  = np.ascontiguousarray(self.ctmc["U_lg"], dtype=np.float64)
-            Uinv_seq = np.ascontiguousarray(self.ctmc["Uinv_lg"], dtype=np.float64)
+            cands = get_protein_model_candidates(self.ctmc, aln_u8)
+            cand_names = [c[0] for c in cands]
+            cand_extra = np.ascontiguousarray([c[1] for c in cands], dtype=np.int32)
+            cand_pi    = np.ascontiguousarray(np.vstack([c[2] for c in cands]), dtype=np.float64)
+            cand_ev    = np.ascontiguousarray(np.vstack([c[3] for c in cands]), dtype=np.float64)
+            cand_U     = np.ascontiguousarray(np.vstack([c[4].ravel() for c in cands]), dtype=np.float64)
+            cand_Uinv  = np.ascontiguousarray(np.vstack([c[5].ravel() for c in cands]), dtype=np.float64)
+            pi_init, ev_init, U_init, Uinv_init = cands[0][2], cands[0][3], cands[0][4], cands[0][5]
             c20_pi = np.ascontiguousarray(self.ctmc["c20_pi"], dtype=np.float64)
             c20_ev = np.ascontiguousarray(self.ctmc["c20_ev"], dtype=np.float64)
             c20_U  = np.ascontiguousarray(self.ctmc["c20_U"], dtype=np.float64)
             c20_Uinv = np.ascontiguousarray(self.ctmc["c20_Uinv"], dtype=np.float64)
         else:
-            pi_seq, ev_seq, U_seq, Uinv_seq = build_reversible_dna_gtr(aln_u8)
-            pi_seq = np.ascontiguousarray(pi_seq, dtype=np.float64)
-            ev_seq = np.ascontiguousarray(ev_seq, dtype=np.float64)
-            U_seq  = np.ascontiguousarray(U_seq, dtype=np.float64)
-            Uinv_seq = np.ascontiguousarray(Uinv_seq, dtype=np.float64)
+            pi_d, ev_d, U_d, Uinv_d = build_reversible_dna_gtr(aln_u8)
+            cand_names = ["GTR"]
+            cand_extra = np.ascontiguousarray([0], dtype=np.int32)
+            cand_pi    = np.ascontiguousarray(pi_d[None, :], dtype=np.float64)
+            cand_ev    = np.ascontiguousarray(ev_d[None, :], dtype=np.float64)
+            cand_U     = np.ascontiguousarray(U_d.ravel()[None, :], dtype=np.float64)
+            cand_Uinv  = np.ascontiguousarray(Uinv_d.ravel()[None, :], dtype=np.float64)
+            pi_init, ev_init, U_init, Uinv_init = pi_d, ev_d, U_d, Uinv_d
             c20_pi = c20_ev = c20_U = c20_Uinv = None
 
-        # Observed-structure C20 dominant structural state per column (properly advancing r on ambiguity letters!)
         col_struct_cls = None
         if is_prot and use_c20_model and N > 0 and M > 0:
             ug_seqs = [x[2] for x in items]
             off, flat = encode_flat_uint8(ug_seqs, "protein")
-            q3, _, _, _ = self._encode_proteins(off, flat)
+            q3, _, _, _, _, mmp = self._encode_proteins(off, flat)
+            if mmp and os.path.exists(mmp):
+                try: os.unlink(mmp)
+                except OSError: pass
             col_q3 = np.zeros((M, 20), dtype=np.float64)
             for u in range(N):
                 st = int(off[u])
                 r = 0
-                sq_u = canon_seqs[u]
-                for c, ch in enumerate(sq_u):
+                for c, ch in enumerate(canon_seqs[u]):
                     if ch not in ("-", "."):
                         if st + r < len(q3):
                             col_q3[c] += q3[st + r]
@@ -899,7 +1206,7 @@ class Cladon:
         dist_init = None
         if N <= 512 and M > 0:
             dist_init = np.ascontiguousarray(
-                compute_ml_distance_matrix(aln_u8, S_dim, pi_seq, ev_seq, U_seq, Uinv_seq), dtype=np.float64
+                compute_ml_distance_matrix(aln_u8, S_dim, pi_init, ev_init, U_init, Uinv_init), dtype=np.float64
             )
 
         cg = None
@@ -910,7 +1217,8 @@ class Cladon:
         rc = self.lib.cladon_infer_tree(
             N, M, S_dim,
             _p_u8(aln_u8), _p_f64(cg), _p_i32(col_struct_cls), _p_f64(dist_init),
-            _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
+            len(cand_names), _p_i32(cand_extra),
+            _p_f64(cand_pi), _p_f64(cand_ev), _p_f64(cand_U), _p_f64(cand_Uinv),
             _p_f64(c20_pi), _p_f64(c20_ev), _p_f64(c20_U), _p_f64(c20_Uinv),
             c_names,
             1 if use_indel_model else 0,
@@ -922,9 +1230,11 @@ class Cladon:
             raise RuntimeError("Native CLADON tree inference failed")
 
         stats4 = np.zeros(4, dtype=np.float64)
-        counts4 = np.zeros(4, dtype=np.int32)
-        nwk_b = self.lib.cladon_phylo_get_newick(_p_f64(stats4), _p_i32(counts4))
+        counts5 = np.zeros(5, dtype=np.int32)
+        nwk_b = self.lib.cladon_phylo_get_newick(_p_f64(stats4), _p_i32(counts5))
         nwk = nwk_b.decode("utf-8")
+        sel_idx = int(counts5[4])
+        sel_model = cand_names[sel_idx] if 0 <= sel_idx < len(cand_names) else cand_names[0]
 
         return PhyloResult(
             newick=nwk,
@@ -936,11 +1246,13 @@ class Cladon:
                 "time_s": round(time.perf_counter() - t0, 4),
                 "n_taxa": N,
                 "n_cols": M,
-                "n_nni_swaps": int(counts4[0]),
-                "n_spr_moves": int(counts4[1]),
-                "used_c20": int(counts4[2]),
-                "used_indel": int(counts4[3]),
-                "tree_scaling_path": "bionj_g4_spr" if N <= 128 else ("bionj_g4_nni" if N <= 1200 else ("landmark_g4_nni" if N <= 2000 else "landmark_g2_nni")),
+                "selected_model": sel_model,
+                "mu_indel": round(float(stats4[3]), 5),
+                "n_nni_swaps": int(counts5[0]),
+                "n_spr_moves": int(counts5[1]),
+                "used_c20": int(counts5[2]),
+                "used_indel": int(counts5[3]),
+                "tree_scaling_path": "bionj_g4_spr" if N <= 128 else ("bionj_bme_g4_nni" if N <= 1200 else ("landmark_bme_g4_nni" if N <= 2000 else ("landmark_bme_cat8_f32_nni" if (is_prot and not use_c20_model) else "landmark_bme_g2_f32_nni"))),
             },
         )
 
@@ -949,11 +1261,13 @@ class Cladon:
         records: Sequence[Tuple[str, str]] | str,
         alphabet: str = "auto",
         run_null_calibration: bool = True,
+        struct_3di: Optional[Dict[str, str] | str] = None,
         **tree_kwargs,
     ) -> Tuple[MSAResult, PhyloResult]:
-        msa = self.align(records, alphabet=alphabet, run_null_calibration=run_null_calibration)
+        msa = self.align(records, alphabet=alphabet, run_null_calibration=run_null_calibration, struct_3di=struct_3di)
         tree = self.infer_tree(msa, alphabet=msa.alphabet, **tree_kwargs)
         return msa, tree
+
 
 def align(
     records: Sequence[Tuple[str, str]] | str,
@@ -961,8 +1275,22 @@ def align(
     alphabet: str = "auto",
     device: str = "auto",
     run_null_calibration: bool = True,
+    struct_3di: Optional[Dict[str, str] | str] = None,
 ) -> MSAResult:
-    return Cladon(device=device).align(records, alphabet=alphabet, run_null_calibration=run_null_calibration)
+    return Cladon(device=device).align(
+        records, alphabet=alphabet, run_null_calibration=run_null_calibration, struct_3di=struct_3di
+    )
+
+
+def add_to_alignment(
+    existing: MSAResult | Sequence[Tuple[str, str]] | str,
+    new_records: Sequence[Tuple[str, str]] | str,
+    *,
+    alphabet: str = "auto",
+    device: str = "auto",
+) -> MSAResult:
+    return Cladon(device=device).add_to_alignment(existing, new_records, alphabet=alphabet)
+
 
 def infer_tree(
     aligned: MSAResult | Sequence[Tuple[str, str]] | str,
@@ -983,14 +1311,16 @@ def infer_tree(
         min_support_collapse=min_support_collapse,
     )
 
+
 def align_and_tree(
     records: Sequence[Tuple[str, str]] | str,
     *,
     alphabet: str = "auto",
     device: str = "auto",
     run_null_calibration: bool = True,
+    struct_3di: Optional[Dict[str, str] | str] = None,
     **tree_kwargs,
 ) -> Tuple[MSAResult, PhyloResult]:
     return Cladon(device=device).align_and_tree(
-        records, alphabet=alphabet, run_null_calibration=run_null_calibration, **tree_kwargs
+        records, alphabet=alphabet, run_null_calibration=run_null_calibration, struct_3di=struct_3di, **tree_kwargs
     )

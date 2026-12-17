@@ -116,8 +116,8 @@ cladon.align({PROT_FAMILY[:2]!r}, alphabet="protein", device="cpp_lite")
 assert "cladon.encoder" not in sys.modules
 assert "torch" not in sys.modules
 """
-    # pytest can add src/ to its own search path without setting PYTHONPATH.
     subprocess.run([sys.executable, "-c", code, str(package_root)], check=True)
+
 
 def test_pure_cpp_lite_cpu_backend_works_without_gpu():
     cl = Cladon(device="cpp_lite")
@@ -254,3 +254,211 @@ def test_rna_and_dna_exact_equivalence_with_u_preserved():
     assert mc_dna.alphabet == "dna" and mc_rna.alphabet == "rna"
     assert mc_rna.aligned_seqs == [s.replace("T", "U") for s in mc_dna.aligned_seqs]
     assert tc_rna.newick == tc_dna.newick
+
+
+def test_int64_offsets_and_bounded_recursive_voronoi_spanner():
+    from cladon.io import encode_flat_uint8
+    from cladon.engine import _build_canonical_spanner
+    off, flat = encode_flat_uint8(["ACDEFG", "GHIKLM"], "protein")
+    assert off.dtype == np.int64 and int(off[-1]) == 12
+    # Skewed N=3,200 (85% in one tight cluster): bounded recursive Voronoi stays fast & connected!
+    rng = np.random.default_rng(123)
+    base = rng.standard_normal(32).astype(np.float32); base /= np.linalg.norm(base)
+    X = np.vstack([
+        base + 0.05 * rng.standard_normal((2700, 32)).astype(np.float32),
+        rng.standard_normal((500, 32)).astype(np.float32),
+    ])
+    X /= np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-8)
+    eu, ev, mode = _build_canonical_spanner(X)
+    assert mode == "megascale_voronoi" and len(eu) > 3200
+
+
+def test_auto_orf_codon_detection_and_noncoding_rejection():
+    from cladon.io import detect_coding_orf
+    # Realistic 333-nt (111-codon) stop-free coding family triggers automatic codon alignment; random DNA does NOT!
+    coding_fam = [(nm, sq * 6) for nm, sq in DNA_FAMILY]
+    ok, fr, pv = detect_coding_orf([s for _, s in coding_fam])
+    assert ok is True and fr == 0 and pv < 0.01
+    cl = Cladon()
+    r_auto = cl.align(coding_fam, alphabet="auto", run_null_calibration=False)
+    assert r_auto.stats.get("mode") == "codon_auto"
+    rng = np.random.default_rng(999)
+    rand_dna = [(f"n{i}", "".join(rng.choice(list("ACGT"), size=300))) for i in range(6)]
+    ok_r, _, _ = detect_coding_orf([s for _, s in rand_dna])
+    assert ok_r is False
+
+
+def test_direct_3di_structure_input_and_length_validation():
+    cl = Cladon()
+    # Provide valid 3Di strings matching PROT_FAMILY lengths
+    s3_map = {nm: "D" * len(sq) for nm, sq in PROT_FAMILY}
+    r = cl.align(PROT_FAMILY, alphabet="protein", struct_3di=s3_map, run_null_calibration=False)
+    assert r.stats["used_direct_3di"] == len(PROT_FAMILY)
+    assert len(r.aligned_seqs) == len(PROT_FAMILY)
+    # Length mismatch must raise ValueError cleanly
+    bad_map = {PROT_FAMILY[0][0]: "DDD"}
+    with pytest.raises(ValueError, match="3Di sequence length mismatch"):
+        cl.align(PROT_FAMILY, alphabet="protein", struct_3di=bad_map, run_null_calibration=False)
+
+
+def test_incremental_add_to_alignment_and_cli_add():
+    from cladon import add_to_alignment
+    cl = Cladon()
+    base = cl.align(PROT_FAMILY[:3], alphabet="protein", run_null_calibration=False)
+    added = add_to_alignment(base, PROT_FAMILY[3:])
+    assert len(added.names) == len(PROT_FAMILY)
+    assert len({len(s) for s in added.aligned_seqs}) == 1
+    assert added.stats["mode"] == "add" and added.stats["n_added"] == 1
+    # Ungapped content of every sequence is preserved identically!
+    for (nm, raw_s), aln_s in zip(PROT_FAMILY, added.aligned_seqs):
+        assert aln_s.replace("-", "") == raw_s
+    # CLI `cladon add` end-to-end
+    with tempfile.TemporaryDirectory() as td:
+        ex_p = os.path.join(td, "ex.fa"); base.to_fasta(ex_p)
+        nw_p = os.path.join(td, "nw.fa"); write_fasta(nw_p, PROT_FAMILY[3:])
+        out_p = os.path.join(td, "out.fa")
+        assert cli_main(["add", ex_p, nw_p, "-o", out_p]) == 0
+        recs_out = parse_fasta(out_p)
+        assert len(recs_out) == len(PROT_FAMILY)
+
+
+def test_bic_protein_model_selection_records_valid_model():
+    cl = Cladon()
+    msa = cl.align(PROT_FAMILY, alphabet="protein", run_null_calibration=False)
+    tr = cl.infer_tree(msa)
+    assert tr.stats["selected_model"] in {"LG", "LG+F", "WAG", "WAG+F", "JTT", "JTT+F", "Q.pfam", "Q.pfam+F"}
+    assert tr.newick.endswith(";")
+
+
+def test_spr_identical_leaves_no_clv_crash():
+    # Regression test for leaf-sourced edge flip during SPR sweep (identical distant leaves)
+    cl = Cladon()
+    seqs = [
+        ("t0", "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"),
+        ("t1", "CGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTA"),
+        ("t2", "GTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC"),
+        ("t3", "TACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACG"),
+        ("t4", "CCGTACGTCCGTACGTCCGTACGTCCGTACGTCCGTACGTCCGTACGTCCGTACGTCCGT"),
+        ("t5", "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT"),
+    ]
+    tr = cl.infer_tree(seqs, alphabet="dna")
+    assert tr.newick.endswith(";") and np.isfinite(tr.loglik)
+
+
+def test_long_unequal_length_banded_prefix_recall():
+    # Regression test for banded Pair-HMM on long unequal-length DNA pairs (prefix 3,000 vs 6,000 nt)
+    rng = np.random.default_rng(3)
+    s = "".join(rng.choice(list("ACGT"), size=6000))
+    m = Cladon(device="cpu").align([("full", s), ("frag", s[:3000])], alphabet="dna", run_null_calibration=False)
+    d = dict(zip(m.names, m.aligned_seqs))
+    i = j = ok = 0
+    for x, y in zip(d["full"], d["frag"]):
+        if x != "-" and y != "-" and i == j:
+            ok += 1
+        if x != "-": i += 1
+        if y != "-": j += 1
+    assert ok / 3000.0 > 0.99
+
+
+def test_large_n_substitution_only_no_overgapping():
+    # Regression test for megascale profile-profile merge (zero over-gapping on substitution-only families)
+    rng = np.random.default_rng(5)
+    A = np.array(list("ACGT"))
+    anc = rng.choice(A, 120)
+    recs = []
+    for k in range(1050):
+        a = anc.copy()
+        mask = rng.random(a.size) < 0.08
+        a[mask] = rng.choice(A, int(mask.sum()))
+        recs.append((f"s{k}", "".join(a)))
+    m = Cladon(device="cpu").align(recs, alphabet="dna", run_null_calibration=False)
+    assert m.stats["scaling_path"] == "megascale_voronoi"
+    assert m.stats["n_cols"] <= 125
+
+
+def test_lazy_torch_import_for_dna_process():
+    # Ensure importing cladon and running DNA alignment does not eagerly import PyTorch
+    import subprocess, sys
+    code = (
+        "import sys, cladon; "
+        "assert 'torch' not in sys.modules; "
+        "r = cladon.Cladon(device='cpu').align([('a','ACGTACGTACGTACGT'),('b','ACGTACGTACGTACGT')], alphabet='dna', run_null_calibration=False); "
+        "assert 'torch' not in sys.modules and len(r.aligned_seqs) == 2"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+def test_forward_block_null_homopolymers_and_multiseed_iid_calibration():
+    cl_lite = Cladon(device="cpp_lite")
+    # Zero-entropy homopolymers across protein, DNA, and RNA must all be rejected cleanly
+    for recs, alpha in [
+        ([("a", "C" * 50), ("b", "C" * 50)], "protein"),
+        ([("a", "G" * 60), ("b", "G" * 60)], "dna"),
+        ([("a", "U" * 60), ("b", "U" * 60)], "rna"),
+    ]:
+        r = cl_lite.align(recs, alphabet=alpha, run_null_calibration=True)
+        assert r.homologous is False and np.isfinite(r.homology_p)
+
+    # Multi-seed i.i.d. random protein null canary across N=6 (mode 0), N=16, and N=40 (past N=36 boundary)
+    # on both the fallback C++ encoder and (when PyTorch is installed) the bundled pLM encoder.
+    # Binomial bound: P(X >= 3 | n=15, p=0.01) = 4.2e-4.
+    aa = list("ACDEFGHIKLMNPQRSTVWY")
+    def _check_encoder(cl_obj, n_taxa, n_trials, seed_base, L=120):
+        fps = 0
+        for s in range(n_trials):
+            rng = np.random.default_rng(seed_base + s)
+            recs = [(f"r{i}", "".join(rng.choice(aa, size=L))) for i in range(n_taxa)]
+            r = cl_obj.align(recs, alphabet="protein", run_null_calibration=True)
+            if r.homologous:
+                fps += 1
+        assert fps <= 2, f"Null FP inflation at N={n_taxa}: {fps}/{n_trials} at alpha=0.01"
+
+    _check_encoder(cl_lite, 6, 15, 5100)
+    _check_encoder(cl_lite, 16, 15, 5200)
+    _check_encoder(cl_lite, 40, 10, 5300)
+    try:
+        import torch  # noqa: F401
+        cl_plm = Cladon(device="auto")
+        assert cl_plm.align([("a", "C" * 50), ("b", "C" * 50)], alphabet="protein", run_null_calibration=True).homologous is False
+        _check_encoder(cl_plm, 16, 10, 5400)
+        _check_encoder(cl_plm, 40, 10, 5500)
+    except ImportError:
+        pass
+
+
+def test_megascale_hub_frame_protein_preserves_sequences():
+    cl = Cladon(device="cpp_lite")
+    rng = np.random.default_rng(105)
+    base = list("VLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAH")
+    aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
+    recs = []
+    for k in range(1020):
+        arr = np.array(base)
+        mask = rng.random(len(arr)) < 0.12
+        arr[mask] = rng.choice(aa, int(mask.sum()))
+        recs.append((f"p{k}", "".join(arr)))
+    m = cl.align(recs, alphabet="protein", run_null_calibration=False)
+    assert m.stats["scaling_path"] == "megascale_voronoi"
+    assert len(m.aligned_seqs) == 1020
+    assert len({len(s) for s in m.aligned_seqs}) == 1
+    assert m.aligned_seqs[0].replace("-", "") == recs[0][1]
+
+
+def test_gtr_em_and_streaming_compressed_indels_phylo():
+    cl = Cladon(device="cpu")
+    # 8-taxon gapped DNA alignment exercises streaming O(M) run-length indel compression & Hobolth-Jensen GTR EM
+    aln = [
+        ("t0", "ATGGCCCTGCTGAAGTTCGG---ACCTTCGTGGCCGACTTCCTGAAGATGAACGGCACCTTCGAGCTGCTG"),
+        ("t1", "ATGGCCCTGCTGAAGTTCGG---ACCTTCGTGGCCGATTTCCTGAAGATGAACGGCACCTTCGAGCTGCTG"),
+        ("t2", "ATGGCTCTGCTGAAGTTCGGAGATACCTTTGTAGCCGATTTCCTGAAGATGAACGGGACCTTCGAGCTACT"),
+        ("t3", "ATGGCTCTGCTGAAGTTCGGAGATACCTTTGTAGCCGATTTCCTGAAGATGAACGGGACCTTCGAGCTGCT"),
+        ("t4", "ATGGCACTGCTCAAATTCGGCGACACGTTCGTGGCGG---TTTCTCAAGATGAACGGCTCCTTCGAGCTGC"),
+        ("t5", "ATGGCACTGCTCAAATTCGGCGACACGTTCGTGGCGG---TTTCTCAAGATGAACGGCTCCTTCGAGCTGG"),
+        ("t6", "ATGGCCCTGCTGAAATTTGGTGATACCTTCGTCGCAGACTTCCTGAAAATGAACGGCACCTTCGAACTGCT"),
+        ("t7", "ATGGCCCTGCTGAAATTTGGTGATACCTTCGTCGCAGACTTCCTGAAAATGAACGGCACCTTCGAACTGCC"),
+    ]
+    tr = cl.infer_tree(aln, alphabet="dna", use_indel_model=True)
+    assert tr.stats["selected_model"] == "GTR"
+    assert tr.stats["used_indel"] == 1
+    assert np.isfinite(tr.loglik) and tr.newick.endswith(";")

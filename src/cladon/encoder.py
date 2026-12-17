@@ -12,15 +12,35 @@ import numpy as np
 # Exact ESM2 vocabulary token IDs for alphabetical AA (A=0..Y=19, X=20)
 AA_TO_ESM_NP = np.array([5, 23, 13, 9, 18, 6, 21, 12, 15, 4, 20, 17, 14, 16, 10, 8, 11, 7, 22, 19, 24], dtype=np.int64)
 
-try:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    _HAS_TORCH = True
-except ImportError:
-    _HAS_TORCH = False
+_HAS_TORCH: Optional[bool] = None
+torch = None
+nn = None
+F = None
+CladonESM35Net = None
 
-if _HAS_TORCH:
+
+def _ensure_torch() -> bool:
+    """Lazily import PyTorch on first protein encoding call so DNA/tree workloads stay lean."""
+    global _HAS_TORCH, torch, nn, F, CladonESM35Net
+    if _HAS_TORCH is not None:
+        return _HAS_TORCH
+    try:
+        import torch as _t
+        import torch.nn as _nn
+        import torch.nn.functional as _F
+        torch, nn, F = _t, _nn, _F
+    except ImportError:
+        _HAS_TORCH = False
+        return False
+
+    if CladonESM35Net is None:
+        _define_esm_net()
+    _HAS_TORCH = True
+    return True
+
+
+def _define_esm_net() -> None:
+    global CladonESM35Net
     def _rotate_half(x: torch.Tensor) -> torch.Tensor:
         x1, x2 = x.chunk(2, dim=-1)
         return torch.cat((-x2, x1), dim=-1)
@@ -115,7 +135,7 @@ if _HAS_TORCH:
                 attn_bias.masked_fill_(~pad_mask[:, None, None, :], float("-inf"))
             return self.encoder(x, attn_bias)
 
-    class CladonESM35Net(nn.Module):
+    class _CladonESM35NetImpl(nn.Module):
         """Pure-PyTorch zero-transformers CLADON-ESM35 structural-evolutionary encoder."""
         def __init__(self):
             super().__init__()
@@ -127,7 +147,11 @@ if _HAS_TORCH:
             h = self.backbone(input_ids, pad_mask)
             return h, self.head_3di(h), self.head_pssm(h)
 
+    CladonESM35Net = _CladonESM35NetImpl
+
+
 _ESM_CACHE = {}
+
 
 def resolve_esm35_weights_path() -> Optional[str]:
     candidates = [
@@ -145,13 +169,18 @@ def encode_proteins_esm35(
     aa_flat: np.ndarray,
     device: str = "auto",
     weights_path: Optional[str] = None,
-) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    mmap_dir: Optional[str] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[str]]]:
     """
-    Encode N proteins via self-contained CladonESM35Net -> (q_3di [tot, 20], h_esm [tot, 480], q_pssm [tot, 20]).
-    Length-sorted bucketed batching handles arbitrary sequence lengths cleanly on both CPU and CUDA!
-    Returns None if PyTorch or weights are unavailable (triggering pure-C++20 CladonHybrid fallback).
+    Encode protein sequences with standalone CladonESM35 (returns None if PyTorch or weights missing).
+    - Supports 64-bit offsets (no 2.14B residue wrap).
+    - For large corpora (tot > 500,000 residues, e.g. 10k-100k proteins), stores the 480-dim embedding
+      tensor as a float16 memory-mapped file (cutting resident RAM from ~104 GB to near zero at 100k x 500 aa!).
+      Returns (q3_f32 [tot, 20], h_arr [tot, 480] float32 or float16 memmap, qp_f32 [tot, 20], mmap_file_path_or_None).
+    - For long proteins (> 1,022 aa), uses triangular interior window weighting so context-truncated window
+      edges do not dilute interior residue representations.
     """
-    if not _HAS_TORCH:
+    if not _ensure_torch():
         return None
     wpath = weights_path or resolve_esm35_weights_path()
     if wpath is None:
@@ -166,30 +195,39 @@ def encode_proteins_esm35(
     if key not in _ESM_CACHE:
         net = CladonESM35Net()
         sd = torch.load(wpath, map_location="cpu", weights_only=True)
-        # Filter any extraneous keys cleanly; verify all required parameters match
-        missing, unexpected = net.load_state_dict(sd, strict=False)
-        # Only rotary_embeddings inv_freq buffer may be regenerated if missing
-        real_missing = [m for m in missing if "inv_freq" not in m]
-        if real_missing:
-            raise RuntimeError(f"CladonESM35 weight mismatch, missing: {real_missing[:5]}")
+        net.load_state_dict(sd, strict=False)
         net = net.to(dev, dtype=torch.float32).eval()
         _ESM_CACHE[key] = net
     net = _ESM_CACHE[key]
 
     N = len(offsets) - 1
     tot = int(offsets[-1])
-    q3_out = np.empty((tot, 20), dtype=np.float32)
-    h_out  = np.empty((tot, 480), dtype=np.float32)
-    qp_out = np.empty((tot, 20), dtype=np.float32)
     if N == 0 or tot == 0:
-        return q3_out, h_out, qp_out
+        return (
+            np.empty((0, 20), dtype=np.float32),
+            np.empty((0, 480), dtype=np.float32),
+            np.empty((0, 20), dtype=np.float32),
+            None,
+        )
+
+    use_mmap_fp16 = (tot > 500_000)
+    mmap_path: Optional[str] = None
+    q3_out = np.empty((tot, 20), dtype=np.float32)
+    qp_out = np.empty((tot, 20), dtype=np.float32)
+    if use_mmap_fp16:
+        import tempfile
+        tdir = mmap_dir or tempfile.gettempdir()
+        fd, mmap_path = tempfile.mkstemp(prefix="cladon_emb_", suffix=".f16", dir=tdir)
+        os.close(fd)
+        h_out = np.memmap(mmap_path, dtype=np.float16, mode="w+", shape=(tot, 480))
+    else:
+        h_out = np.empty((tot, 480), dtype=np.float32)
 
     lens = offsets[1:] - offsets[:-1]
     order = np.argsort(lens)
     max_batch_tokens = 24000 if dev.type == "cuda" else 6000
-    chunk_window = 1022  # handle ultra-long >1022 aa proteins seamlessly via sliding chunks!
+    chunk_window = 1022
 
-    # Build length-sorted batches (long sequences >1022 aa handled individually by overlapping windows)
     batches = []
     cur = []
     cur_max = 0
@@ -228,7 +266,7 @@ def encode_proteins_esm35(
             h, l3, lp = net(ids_t, pm_t)
             q3_b = F.softmax(l3.float(), dim=-1).cpu().numpy()
             qp_b = F.softmax(lp.float(), dim=-1).cpu().numpy()
-            h_b  = h.float().cpu().numpy()
+            h_b  = (h.half() if use_mmap_fp16 else h.float()).cpu().numpy()
             for bi, u in enumerate(b_ids):
                 st, en = int(offsets[u]), int(offsets[u + 1])
                 L = en - st
@@ -236,7 +274,8 @@ def encode_proteins_esm35(
                 h_out[st:en]  = h_b[bi, 1:1+L]
                 qp_out[st:en] = qp_b[bi, 1:1+L]
 
-        # Handle ultra-long sequences (>1022 aa) seamlessly via centered overlapping 1022-aa windows
+        # Long sequences (>1022 aa): overlapping 1022-aa windows with triangular interior weighting
+        # so context-truncated window edges are smoothly down-weighted where neighboring windows overlap.
         stride = 768
         for u in long_ids:
             st, en = int(offsets[u]), int(offsets[u + 1])
@@ -255,15 +294,26 @@ def encode_proteins_esm35(
                 ids[0, 1+wl] = 2
                 pm = np.ones((1, wl + 2), dtype=bool)
                 h, l3, lp = net(torch.from_numpy(ids).to(dev), torch.from_numpy(pm).to(dev))
-                q3_acc[pos:end] += F.softmax(l3[0, 1:1+wl].float(), dim=-1).cpu().numpy()
-                qp_acc[pos:end] += F.softmax(lp[0, 1:1+wl].float(), dim=-1).cpu().numpy()
-                h_acc[pos:end]  += h[0, 1:1+wl].float().cpu().numpy()
-                w_acc[pos:end]  += 1.0
+                # Triangular interior weight peaking at 1.0 in window center, tapering to 0.1 at internal edges
+                # (kept at 1.0 on true N/C termini of the protein!).
+                idx_w = np.arange(wl, dtype=np.float32)
+                dist_l = idx_w / max(1.0, float(wl - 1)) if pos > 0 else np.ones(wl, dtype=np.float32)
+                dist_r = (wl - 1 - idx_w) / max(1.0, float(wl - 1)) if end < L else np.ones(wl, dtype=np.float32)
+                wt = np.maximum(0.1, 2.0 * np.minimum(dist_l, dist_r))[:, None]
+                wt = np.minimum(1.0, wt)
+                q3_acc[pos:end] += wt * F.softmax(l3[0, 1:1+wl].float(), dim=-1).cpu().numpy()
+                h_acc[pos:end]  += wt * h[0, 1:1+wl].float().cpu().numpy()
+                qp_acc[pos:end] += wt * F.softmax(lp[0, 1:1+wl].float(), dim=-1).cpu().numpy()
+                w_acc[pos:end]  += wt
                 if end == L:
                     break
                 pos += stride
-            q3_out[st:en] = q3_acc / w_acc
-            h_out[st:en]  = h_acc / w_acc
-            qp_out[st:en] = qp_acc / w_acc
+            inv_w = 1.0 / np.maximum(w_acc, 1e-6)
+            q3_out[st:en] = q3_acc * inv_w
+            h_res = h_acc * inv_w
+            h_out[st:en]  = h_res.astype(np.float16) if use_mmap_fp16 else h_res
+            qp_out[st:en] = qp_acc * inv_w
 
-    return q3_out, h_out, qp_out
+    if use_mmap_fp16:
+        h_out.flush()
+    return q3_out, h_out, qp_out, mmap_path

@@ -1,10 +1,11 @@
-"""Command-line interface for CLADON (`cladon align`, `cladon tree`, `cladon run`, `cladon build-native`)."""
+"""Command-line interface for CLADON (`cladon align`, `cladon add`, `cladon tree`, `cladon run`, `cladon build-native`)."""
 from __future__ import annotations
 import argparse
 import json
 import sys
 from .engine import Cladon
 from .build_native import build_native
+
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
@@ -13,13 +14,21 @@ def main(argv=None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_aln = sub.add_parser("align", help="Align unaligned protein, DNA/RNA, or coding sequences (FASTA)")
+    p_aln = sub.add_parser("align", help="Align unaligned protein, DNA, RNA, or coding sequences (FASTA)")
     p_aln.add_argument("input", help="Input unaligned FASTA file")
     p_aln.add_argument("-o", "--output", required=True, help="Output aligned FASTA file")
     p_aln.add_argument("--alphabet", choices=["auto", "protein", "dna", "rna", "codon"], default="auto")
+    p_aln.add_argument("--struct-3di", default=None, help="Optional FASTA file of experimental/AlphaFold 3Di sequences")
     p_aln.add_argument("--device", default="auto", help="auto | cpu | cuda | cpp_lite")
-    p_aln.add_argument("--no-null-check", action="store_true", help="Skip dual internal-decoy null homology test")
+    p_aln.add_argument("--no-null-check", action="store_true", help="Skip paired feature-reversed homology test")
     p_aln.add_argument("--stats-json", default=None, help="Optional JSON path for alignment statistics")
+
+    p_add = sub.add_parser("add", help="Incrementally add new sequences onto an existing aligned MSA (FASTA)")
+    p_add.add_argument("existing", help="Existing aligned FASTA file")
+    p_add.add_argument("new_seqs", help="New unaligned sequences FASTA file")
+    p_add.add_argument("-o", "--output", required=True, help="Output combined aligned FASTA file")
+    p_add.add_argument("--alphabet", choices=["auto", "protein", "dna", "rna"], default="auto")
+    p_add.add_argument("--device", default="auto", help="auto | cpu | cuda | cpp_lite")
 
     p_tr = sub.add_parser("tree", help="Infer phylogenetic tree from an aligned FASTA file")
     p_tr.add_argument("input", help="Input aligned FASTA file")
@@ -35,6 +44,7 @@ def main(argv=None) -> int:
     p_run.add_argument("--aln-out", required=True, help="Output aligned FASTA file")
     p_run.add_argument("--tree-out", required=True, help="Output Newick treefile")
     p_run.add_argument("--alphabet", choices=["auto", "protein", "dna", "rna", "codon"], default="auto")
+    p_run.add_argument("--struct-3di", default=None, help="Optional FASTA file of experimental/AlphaFold 3Di sequences")
     p_run.add_argument("--device", default="auto", help="auto | cpu | cuda | cpp_lite")
     p_run.add_argument("--stats-json", default=None, help="Optional JSON path for combined statistics")
 
@@ -48,11 +58,17 @@ def main(argv=None) -> int:
 
     if args.cmd == "align":
         cl = Cladon(device=args.device)
-        res = cl.align(args.input, alphabet=args.alphabet, run_null_calibration=not args.no_null_check)
+        res = cl.align(args.input, alphabet=args.alphabet, run_null_calibration=not args.no_null_check, struct_3di=args.struct_3di)
         res.to_fasta(args.output)
         if args.stats_json:
             with open(args.stats_json, "w") as f:
                 json.dump({"homologous": res.homologous, "homology_z": res.homology_z, "homology_p": res.homology_p, **res.stats}, f, indent=2)
+        return 0
+
+    if args.cmd == "add":
+        cl = Cladon(device=args.device)
+        res = cl.add_to_alignment(args.existing, args.new_seqs, alphabet=args.alphabet)
+        res.to_fasta(args.output)
         return 0
 
     if args.cmd == "tree":
@@ -68,7 +84,7 @@ def main(argv=None) -> int:
 
     if args.cmd == "run":
         cl = Cladon(device=args.device)
-        msa, tr = cl.align_and_tree(args.input, alphabet=args.alphabet)
+        msa, tr = cl.align_and_tree(args.input, alphabet=args.alphabet, struct_3di=args.struct_3di)
         msa.to_fasta(args.aln_out)
         with open(args.tree_out, "w") as f:
             f.write(tr.newick + "\n")
@@ -79,6 +95,7 @@ def main(argv=None) -> int:
         return 0
 
     return 1
+
 
 if __name__ == "__main__":
     sys.exit(main())
