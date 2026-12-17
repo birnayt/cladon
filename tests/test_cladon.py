@@ -2,10 +2,14 @@
 from __future__ import annotations
 import os
 import random
+import subprocess
+import sys
 import tempfile
+from pathlib import Path
 import numpy as np
 import pytest
 
+import cladon
 from cladon import Cladon, align, infer_tree, align_and_tree, parse_fasta, write_fasta
 from cladon.cli import main as cli_main
 from cladon.evo import load_ctmc_tables, build_reversible_dna_gtr
@@ -97,6 +101,23 @@ def test_nonhomologous_null_rejection_and_star_polytomy():
     msa_d, tree_d = cl.align_and_tree(null_dna, alphabet="dna")
     assert msa_d.homologous is False, f"False positive homology on random DNA (Z={msa_d.homology_z:.2f})"
     assert tree_d.newick.count("(") == 1
+
+def test_dna_and_cpp_lite_do_not_import_optional_encoder():
+    # Other tests may already have loaded the encoder, so use a fresh interpreter.
+    package_root = Path(cladon.__file__).resolve().parents[1]
+    code = f"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import cladon
+
+assert "cladon.encoder" not in sys.modules
+cladon.infer_tree({DNA_FAMILY!r}, alphabet="dna")
+cladon.align({PROT_FAMILY[:2]!r}, alphabet="protein", device="cpp_lite")
+assert "cladon.encoder" not in sys.modules
+assert "torch" not in sys.modules
+"""
+    # pytest can add src/ to its own search path without setting PYTHONPATH.
+    subprocess.run([sys.executable, "-c", code, str(package_root)], check=True)
 
 def test_pure_cpp_lite_cpu_backend_works_without_gpu():
     cl = Cladon(device="cpp_lite")

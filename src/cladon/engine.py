@@ -16,7 +16,6 @@ from .io import (
     canonicalize_sequences, detect_alphabet, diresidue_euler_shuffle, encode_flat_uint8,
     parse_fasta, write_fasta,
 )
-from .encoder import encode_proteins_esm35
 from .evo import (
     DATA_DIR, build_reversible_dna_gtr, compute_ml_distance_matrix, load_ctmc_tables,
 )
@@ -424,6 +423,8 @@ class Cladon:
 
     def _encode_proteins(self, offsets: np.ndarray, aa_flat: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
         if self.device != "cpp_lite":
+            from .encoder import encode_proteins_esm35
+
             res = encode_proteins_esm35(offsets, aa_flat, device=self.device)
             if res is not None:
                 q3, h, qp = res
