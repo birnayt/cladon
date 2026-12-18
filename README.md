@@ -2,7 +2,7 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/cladon/blob/main/paper/CLADON.pdf)
 
-https://github.com/user-attachments/assets/2bd02964-117f-47a2-b043-2f38fe0b4f7a
+https://github.com/user-attachments/assets/4937bf23-dbb5-40a0-aa81-c444e52279b3
 
 **Structure-aware multiple sequence alignment and maximum-likelihood phylogenetic tree inference with no dataset-specific tuning.**
 
