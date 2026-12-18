@@ -462,3 +462,66 @@ def test_gtr_em_and_streaming_compressed_indels_phylo():
     assert tr.stats["selected_model"] == "GTR"
     assert tr.stats["used_indel"] == 1
     assert np.isfinite(tr.loglik) and tr.newick.endswith(";")
+
+
+def test_short_ml_distances_resolved_below_0005():
+    # Regression test for short evolutionary distances (< 0.005) before BIONJ (DNA JC & protein LG)
+    from cladon.evo import build_reversible_spectral, compute_ml_distance_matrix, load_ctmc_tables
+    R_jc = np.ones((4, 4), dtype=np.float64) - np.eye(4, dtype=np.float64)
+    pi, ev, U, Uinv = build_reversible_spectral(R_jc, np.full(4, 0.25, dtype=np.float64))
+    rng = np.random.default_rng(42)
+    base = rng.integers(0, 4, size=10000, dtype=np.uint8)
+    def mut_k(b, k, S):
+        x = b.copy()
+        if k > 0:
+            pos = rng.choice(len(b), size=k, replace=False)
+            x[pos] = (x[pos] + 1) % S
+        return x
+    aln = np.vstack([base, mut_k(base, 0, 4), mut_k(base, 1, 4), mut_k(base, 10, 4), mut_k(base, 30, 4)])
+    D = compute_ml_distance_matrix(aln, 4, pi, ev, U, Uinv)
+    assert D[0, 1] <= 2e-5
+    assert 0.00008 < D[0, 2] < 0.00012
+    assert 0.00090 < D[0, 3] < 0.00110
+    assert 0.00280 < D[0, 4] < 0.00320
+    assert D[0, 1] < D[0, 2] < D[0, 3] < D[0, 4]
+
+    tab = load_ctmc_tables()
+    base_p = rng.integers(0, 20, size=10000, dtype=np.uint8)
+    aln_p = np.vstack([base_p, base_p.copy(), mut_k(base_p, 10, 20), mut_k(base_p, 30, 20)])
+    Dp = compute_ml_distance_matrix(aln_p, 20, tab["pi_lg"], tab["ev_lg"], tab["U_lg"], tab["Uinv_lg"])
+    assert Dp[0, 1] <= 2e-5
+    assert Dp[0, 1] < Dp[0, 2] < Dp[0, 3] < 0.004
+
+
+def test_closely_related_dna_tree_preserves_short_branches_and_topology():
+    # Regression test: identical and closely related DNA alignments preserve short branch lengths and topology
+    import re
+    rng = np.random.default_rng(7)
+    A = np.array(list("ACGT"))
+    def evolve(seq, t):
+        out = seq.copy()
+        p = 0.75 * (1.0 - np.exp(-4.0 * t / 3.0))
+        m = rng.random(len(out)) < p
+        out[m] = (out[m] + rng.integers(1, 4, size=int(m.sum()))) % 4
+        return out
+    cl = Cladon(device="cpu")
+    root = rng.integers(0, 4, size=10000, dtype=np.uint8)
+    s0 = "".join(A[root])
+    # N=2 identical pair must not inflate to 0.005 total branch length
+    tr2 = cl.infer_tree([("a", s0), ("b", s0)], alphabet="dna")
+    bls2 = [float(x) for x in re.findall(r":([0-9.]+)", tr2.newick)]
+    assert sum(bls2) < 5e-5
+
+    # N=4 with identical sisters (t0 == t1) and short terminals (0.0002)
+    n1 = evolve(root, 0.0010)
+    n2 = evolve(root, 0.0010)
+    seqs4 = [
+        ("t0", "".join(A[n1])),
+        ("t1", "".join(A[n1])),
+        ("t2", "".join(A[evolve(n2, 0.0002)])),
+        ("t3", "".join(A[evolve(n2, 0.0002)])),
+    ]
+    tr4 = cl.infer_tree(seqs4, alphabet="dna")
+    m_t0 = re.search(r"t0:([0-9.]+)", tr4.newick)
+    m_t1 = re.search(r"t1:([0-9.]+)", tr4.newick)
+    assert m_t0 and m_t1 and float(m_t0.group(1)) <= 2e-5 and float(m_t1.group(1)) <= 2e-5

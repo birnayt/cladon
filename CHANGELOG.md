@@ -2,6 +2,11 @@
 
 All notable changes to CLADON. Benchmarks are in the [README](README.md).
 
+## v1.2.1 — 2026-12-18
+
+- Extended `compute_ml_distance_matrix` log-grid to `geomspace(1e-5, 4.5, 64)` (and log guard `1e-12 -> 1e-15`) so distinct short DNA and protein distances below `0.005` are resolved before BIONJ (#2, @Ruheng-W).
+- Replaced fixed `-0.01` downward trust bound and `1e-5` stop check in 1D branch optimization (`eval_edge_opt_bl`, `optimize_branch`, `spr_sweep`) with scale-relative `-0.75 * t` and `min(1e-5, 0.05 * t)` (#2).
+
 ## v1.2.0 — 2026-12-17
 
 - **Calibrated divergence mixture and cached edge channels.** Cached divergence-independent bidirectional embedding (EBA) and PSSM matrices once per edge (capped at 256 MB across EM edges) and weighted two-scale Pair-HMM posteriors by Karlin-Altschul-scaled `logZ(t)` instead of per-residue `exp_score_per_res / beta_ka`. Cached long-pair k-mer anchor envelopes once per edge, fixed reversed-sequence anchoring, and prevented double-counting clipped EM transitions on band retries.

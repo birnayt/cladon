@@ -1987,9 +1987,9 @@ struct PhyloMLEngine {
             double step;
             if (d2 < -1e-6) step = -d1 / d2;
             else step = (d1 > 0.0) ? std::min(0.25 * t + 0.02, 0.5) : -std::min(0.4 * t, 0.2);
-            step = std::clamp(step, -0.5 * t - 0.01, std::max(0.5 * t, 0.25));
+            step = std::clamp(step, -0.75 * t, std::max(0.5 * t, 0.25));
             double t_new = std::clamp(t + step, 1e-5, 6.0);
-            if (std::fabs(t_new - t) < 1e-5) break;
+            if (std::fabs(t_new - t) < std::min(1e-5, 0.05 * t)) break;
             t = t_new;
         }
         double ll_end = edge_loglik(T, e, t);
@@ -2013,9 +2013,9 @@ struct PhyloMLEngine {
             } else {
                 step = (d1 > 0.0) ? std::min(0.25 * t + 0.02, 0.5) : -std::min(0.4 * t, 0.2);
             }
-            step = std::clamp(step, -0.5 * t - 0.01, std::max(0.5 * t, 0.25));
+            step = std::clamp(step, -0.75 * t, std::max(0.5 * t, 0.25));
             double t_new = std::clamp(t + step, 1e-5, 6.0);
-            if (std::fabs(t_new - t) < 1e-5) break;
+            if (std::fabs(t_new - t) < std::min(1e-5, 0.05 * t)) break;
             t = t_new;
         }
         // Final verify
@@ -2345,9 +2345,9 @@ struct PhyloMLEngine {
                             if (lcur > ll) ll = lcur;
                             if (std::fabs(d1) < 1e-4) break;
                             double step = (d2 < -1e-6) ? (-d1 / d2) : ((d1 > 0.0) ? std::min(0.25 * t_cand + 0.02, 0.5) : -std::min(0.4 * t_cand, 0.2));
-                            step = std::clamp(step, -0.5 * t_cand - 0.01, std::max(0.5 * t_cand, 0.25));
+                            step = std::clamp(step, -0.75 * t_cand, std::max(0.5 * t_cand, 0.25));
                             double tn = std::clamp(t_cand + step, 1e-5, 6.0);
-                            if (std::fabs(tn - t_cand) < 1e-5) break;
+                            if (std::fabs(tn - t_cand) < std::min(1e-5, 0.05 * t_cand)) break;
                             t_cand = tn;
                         }
                         double lend = edge_loglik(T, pe, t_cand);

@@ -151,12 +151,12 @@ def compute_ml_distance_matrix(
     for BIONJ initialization.
     """
     N, M = aln_u8.shape
-    t_grid = np.geomspace(0.005, 4.5, 32)
+    t_grid = np.geomspace(1e-5, 4.5, 64)
     logP_grid = np.empty((len(t_grid), S_dim * S_dim), dtype=np.float64)
     for k, t in enumerate(t_grid):
         # Continuous-Gamma(alpha=1) marginal transition matrix prevents long-branch compression
         P = (U * (1.0 / (1.0 - t * ev))[None, :]) @ Uinv
-        logP_grid[k] = np.log(np.maximum(P, 1e-12)).ravel()
+        logP_grid[k] = np.log(np.maximum(P, 1e-15)).ravel()
 
     D = np.zeros((N, N), dtype=np.float64)
     valid_mask = (aln_u8 < S_dim)
