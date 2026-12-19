@@ -1136,14 +1136,15 @@ struct PhyloMLEngine {
         // Compress identical columns (including optional structural class) into unique patterns
         std::vector<int> order(M);
         std::iota(order.begin(), order.end(), 0);
+        auto norm_st = [&](uint8_t v) -> uint8_t { return (v < S) ? v : (uint8_t)S; };
         auto col_less = [&](int c1, int c2) -> bool {
             if (col_struct_cls && col_struct_cls[c1] != col_struct_cls[c2])
                 return col_struct_cls[c1] < col_struct_cls[c2];
             if (col_rate_cls && col_rate_cls[c1] != col_rate_cls[c2])
                 return col_rate_cls[c1] < col_rate_cls[c2];
             for (int u = 0; u < N; ++u) {
-                uint8_t a = aln[(size_t)u * M + c1];
-                uint8_t b = aln[(size_t)u * M + c2];
+                uint8_t a = norm_st(aln[(size_t)u * M + c1]);
+                uint8_t b = norm_st(aln[(size_t)u * M + c2]);
                 if (a != b) return a < b;
             }
             return false;
@@ -1152,7 +1153,7 @@ struct PhyloMLEngine {
             if (col_struct_cls && col_struct_cls[c1] != col_struct_cls[c2]) return false;
             if (col_rate_cls && col_rate_cls[c1] != col_rate_cls[c2]) return false;
             for (int u = 0; u < N; ++u) {
-                if (aln[(size_t)u * M + c1] != aln[(size_t)u * M + c2]) return false;
+                if (norm_st(aln[(size_t)u * M + c1]) != norm_st(aln[(size_t)u * M + c2])) return false;
             }
             return true;
         };
@@ -1184,7 +1185,7 @@ struct PhyloMLEngine {
             if (col_struct_cls) pat_struct_class[p] = col_struct_cls[c];
             if (col_rate_cls) pat_rate_cls[p] = col_rate_cls[c];
             for (int u = 0; u < N; ++u) {
-                pat_data[(size_t)u * P + p] = aln[(size_t)u * M + c];
+                pat_data[(size_t)u * P + p] = norm_st(aln[(size_t)u * M + c]);
             }
         }
 
@@ -1212,21 +1213,25 @@ struct PhyloMLEngine {
             last_res[u] = lr;
             int c = fr;
             while (c <= lr) {
-                if (row[c] >= S) {
+                if (row[c] == S) {
                     int st = c;
-                    while (c <= lr && row[c] >= S) ++c;
+                    while (c <= lr && row[c] == S) ++c;
                     double inv_rl = 1.0 / (double)(c - st);
                     for (int k = st; k < c; ++k) {
                         n_int_gap[k]++;
                         inv_r_sum[k] += inv_rl;
                     }
                     all_int_gaps += (c - st);
-                } else {
+                    all_int_cells += (c - st);
+                } else if (row[c] < S) {
                     n_pres[c]++;
+                    all_int_cells++;
+                    ++c;
+                } else {
+                    // Ambiguous/missing non-gap character (> S, e.g. N, X, B, Z, ?, IUPAC): coded as '?' (state 2)
                     ++c;
                 }
             }
-            if (lr >= fr) all_int_cells += (lr - fr + 1);
         }
 
         // Collect all-present and internally-gapped columns (including all-0 columns removes ascertainment bias
@@ -1254,7 +1259,9 @@ struct PhyloMLEngine {
 
         auto ind_state = [&](int u, int c) -> uint8_t {
             if (c < first_res[u] || c > last_res[u]) return 2;
-            return (aln[(size_t)u * M + c] >= S) ? 1 : 0;
+            uint8_t st = aln[(size_t)u * M + c];
+            if (st == S) return 1;
+            return (st < S) ? 0 : 2;
         };
         int n_raw = (int)raw_cols.size();
         std::vector<int> ord(n_raw);

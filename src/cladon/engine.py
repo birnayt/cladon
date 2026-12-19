@@ -1156,7 +1156,7 @@ class Cladon:
 
         is_prot = (alphabet == "protein")
         S_dim = 20 if is_prot else 4
-        aln_u8 = encode_aligned_matrix_uint8(canon_seqs, alphabet)
+        aln_u8 = encode_aligned_matrix_uint8(canon_seqs, alphabet, distinguish_ambiguous=True)
 
         # BIC Protein Matrix Candidates (LG, LG+F, WAG, WAG+F, JTT, JTT+F, Q.pfam, Q.pfam+F) vs DNA GTR
         cand_names: List[str] = []

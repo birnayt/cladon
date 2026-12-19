@@ -22,6 +22,17 @@ for _ch, _idx in DNA_TO_IDX.items():
     _DNA_LUT[ord(_ch)] = _idx
     _DNA_LUT[ord(_ch.lower())] = _idx
 
+# Aligned-matrix lookup tables separating explicit gaps ('-', '.' -> S) from ambiguous/missing characters (-> S + 1)
+_AA_ALN_LUT = _AA_LUT.copy()
+_AA_ALN_LUT[_AA_ALN_LUT == 20] = 21
+_AA_ALN_LUT[ord("-")] = 20
+_AA_ALN_LUT[ord(".")] = 20
+
+_DNA_ALN_LUT = _DNA_LUT.copy()
+_DNA_ALN_LUT[_DNA_ALN_LUT == 4] = 5
+_DNA_ALN_LUT[ord("-")] = 4
+_DNA_ALN_LUT[ord(".")] = 4
+
 # Standard 3Di alphabet (matches Foldseek alphabetical ACDEFGHIKLMNPQRSTVWY order)
 _3DI_LUT = _AA_LUT
 
@@ -226,13 +237,19 @@ def encode_flat_uint8(seqs: Sequence[str], alphabet: str) -> Tuple[np.ndarray, n
     return offsets, flat
 
 
-def encode_aligned_matrix_uint8(seqs: Sequence[str], alphabet: str) -> np.ndarray:
-    """Vectorized [N, M] aligned uint8 state encoding (0..S-1, S=gap/unknown)."""
+def encode_aligned_matrix_uint8(
+    seqs: Sequence[str], alphabet: str, distinguish_ambiguous: bool = False
+) -> np.ndarray:
+    """Vectorized [N, M] aligned uint8 state encoding (0..S-1 canonical; S=gap; S+1=ambiguous if requested)."""
     N = len(seqs)
     M = len(seqs[0]) if N > 0 else 0
     if N == 0 or M == 0:
         return np.zeros((N, M), dtype=np.uint8)
-    lut = _DNA_LUT if alphabet in ("dna", "rna") else _AA_LUT
+    is_nuc = alphabet in ("dna", "rna")
+    if distinguish_ambiguous:
+        lut = _DNA_ALN_LUT if is_nuc else _AA_ALN_LUT
+    else:
+        lut = _DNA_LUT if is_nuc else _AA_LUT
     joined = "".join(seqs).encode("ascii", errors="replace")
     raw = np.frombuffer(joined, dtype=np.uint8).reshape(N, M)
     return np.ascontiguousarray(lut[raw], dtype=np.uint8)
