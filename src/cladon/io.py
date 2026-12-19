@@ -49,7 +49,8 @@ def parse_fasta(path: str) -> List[Tuple[str, str]]:
             if line.startswith(">"):
                 if cur_name is not None:
                     records.append((cur_name, "".join(buf)))
-                cur_name = line[1:].strip().split()[0]
+                parts = line[1:].strip().split()
+                cur_name = parts[0] if parts else ""
                 buf = []
             else:
                 buf.append(line)
