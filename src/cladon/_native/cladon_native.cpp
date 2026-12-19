@@ -192,15 +192,18 @@ int cladon_score_forward_block_null(
     auto make_blocks = [](int L, int B, int* cuts) {
         for (int b = 0; b <= B; ++b) cuts[b] = (b * L) / B;
     };
-    // Exact zero-entropy homopolymer check: for c^L, every permutation is the identical string,
-    // so pLM positional-encoding residuals must not create spurious permutation differences.
-    auto is_homopolymer = [&](const uint8_t* a, int L) -> bool {
-        if (L <= 0) return true;
+    // Exclude sequences with < 5 canonical residues or homopolymers (every permutation is identical,
+    // so pLM positional-encoding residuals must not create spurious permutation differences).
+    auto is_untestable = [&](const uint8_t* a, int L) -> bool {
+        if (L < 5) return true;
+        int n_valid_res = 0;
         uint8_t first = 255;
+        bool all_same = true;
         for (int i = 0; i < L; ++i) {
             if (a[i] < A_dim) {
                 if (first == 255) first = a[i];
-                else if (a[i] != first) return false;
+                else if (a[i] != first) all_same = false;
+                if (++n_valid_res >= 5 && !all_same) return false;
             }
         }
         return true;
@@ -256,7 +259,7 @@ int cladon_score_forward_block_null(
             int u = u_ids[idx], v = v_ids[idx];
             int64_t su = offsets[u], sv = offsets[v];
             int Lu = (int)(offsets[u + 1] - su), Lv = (int)(offsets[v + 1] - sv);
-            if (Lu < 5 || Lv < 5 || is_homopolymer(aa_flat + su, Lu) || is_homopolymer(aa_flat + sv, Lv)) {
+            if (is_untestable(aa_flat + su, Lu) || is_untestable(aa_flat + sv, Lv)) {
                 out_real[idx] = 0.0f;
                 if (out_null) out_null[idx] = 0.0f;
                 continue;
@@ -355,7 +358,7 @@ int cladon_score_forward_block_null(
     for (int idx = 0; idx < n_pairs; ++idx) {
         int u = u_ids[idx], v = v_ids[idx];
         int Lu = (int)(offsets[u + 1] - offsets[u]), Lv = (int)(offsets[v + 1] - offsets[v]);
-        if (Lu < 5 || Lv < 5 || is_homopolymer(aa_flat + offsets[u], Lu) || is_homopolymer(aa_flat + offsets[v], Lv)) continue;
+        if (is_untestable(aa_flat + offsets[u], Lu) || is_untestable(aa_flat + offsets[v], Lv)) continue;
         valid_p[idx] = true;
         n_valid++;
         bool has_plm = (!is_dna && (q3di_flat || zperp_f32 || zperp_f16 || qpssm_flat));

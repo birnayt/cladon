@@ -190,6 +190,22 @@ def _reg_inc_beta(a: float, b: float, x: float) -> float:
     return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
 
 
+_HOMOLOGY_BLOCKS = 5
+_HOMOLOGY_MAX_PAIRS = 32
+
+
+def _is_homology_testable(offsets: np.ndarray, aa_flat: np.ndarray, u: int, A_dim: int) -> bool:
+    """Return True iff sequence u has >= 5 canonical residues and is not a homopolymer."""
+    st, en = int(offsets[u]), int(offsets[u + 1])
+    if en - st < _HOMOLOGY_BLOCKS:
+        return False
+    seg = aa_flat[st:en]
+    valid = seg[seg < A_dim]
+    if valid.size < _HOMOLOGY_BLOCKS:
+        return False
+    return bool(np.any(valid != valid[0]))
+
+
 def _student_t_sf(t_val: float, df: float) -> float:
     if df <= 0.0:
         return 1.0
@@ -596,10 +612,30 @@ class Cladon:
         w2 = 0.0  # Omit contextual embedding channel in null test (breaks block-permutation exchangeability)
         w3 = self._W_PSSM if is_prot else 0.0
 
-        k_pairs = min(32, len(nonempty_unique) // 2)
+        # Exclude sequences that cannot be tested under the B=5 block-permutation null (<5 valid residues
+        # or homopolymers, matching is_untestable in cladon_native.cpp) BEFORE disjoint pairing. Stop once
+        # enough sequences for _HOMOLOGY_MAX_PAIRS are collected so large homogeneous inputs stop after 64
+        # testable sequences instead of scanning all N. Returning (False, 0.0, 1.0, 0.0, 0.0) preserves the
+        # existing MSAResult contract used for empty/gap-only/homopolymer inputs.
+        max_testable = 2 * _HOMOLOGY_MAX_PAIRS
+        testable: List[int] = []
+        for u in nonempty_unique:
+            if _is_homology_testable(offsets, aa_flat, u, A_dim):
+                testable.append(u)
+                if len(testable) >= max_testable:
+                    break
+        if not testable:
+            return False, 0.0, 1.0, 0.0, 0.0
+        if len(testable) == 1:
+            if len(ds.unique_to_origs[testable[0]]) < 2:
+                return False, 0.0, 1.0, 0.0, 0.0
+            k_pairs = 0
+        else:
+            k_pairs = min(_HOMOLOGY_MAX_PAIRS, len(testable) // 2)
+
         if k_pairs >= 4:
-            u_arr = np.ascontiguousarray([nonempty_unique[2 * i] for i in range(k_pairs)], dtype=np.int32)
-            v_arr = np.ascontiguousarray([nonempty_unique[2 * i + 1] for i in range(k_pairs)], dtype=np.int32)
+            u_arr = np.ascontiguousarray([testable[2 * i] for i in range(k_pairs)], dtype=np.int32)
+            v_arr = np.ascontiguousarray([testable[2 * i + 1] for i in range(k_pairs)], dtype=np.int32)
             r_sc = np.zeros(k_pairs, dtype=np.float32)
             n_sc = np.zeros(k_pairs, dtype=np.float32)
             self.lib.cladon_score_forward_block_null(
@@ -623,11 +659,11 @@ class Cladon:
             return (p_val < self._NULL_ALPHA), t_val, p_val, float(np.mean(n_sc)), float(np.std(n_sc, ddof=1))
 
         if k_pairs >= 1:
-            u_list = [nonempty_unique[2 * i] for i in range(k_pairs)]
-            v_list = [nonempty_unique[2 * i + 1] for i in range(k_pairs)]
+            u_list = [testable[2 * i] for i in range(k_pairs)]
+            v_list = [testable[2 * i + 1] for i in range(k_pairs)]
         else:
-            u_list = [nonempty_unique[0]]
-            v_list = [nonempty_unique[0]]
+            u_list = [testable[0]]
+            v_list = [testable[0]]
 
         u_arr = np.ascontiguousarray(u_list, dtype=np.int32)
         v_arr = np.ascontiguousarray(v_list, dtype=np.int32)
